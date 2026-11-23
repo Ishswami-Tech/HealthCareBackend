@@ -3261,6 +3261,15 @@ export class AppointmentsController {
         throw this.errors.authenticationError('User not authenticated', context);
       }
 
+      // A patient checking themself in here is self check-in too: it follows the clinic's QR
+      // self check-in switch (QR_CHECK_IN_DISABLED when off). Staff are never refused by it.
+      if (userRole === String(Role.PATIENT) && this.inPersonCheckIn) {
+        await this.inPersonCheckIn.assertPatientSelfCheckInAllowed(clinicId, {
+          userId,
+          role: userRole,
+        });
+      }
+
       const overrideReason = (forceCheckInDto.reason ?? '').trim();
       if (overrideReason.length === 0) {
         throw this.errors.validationError(

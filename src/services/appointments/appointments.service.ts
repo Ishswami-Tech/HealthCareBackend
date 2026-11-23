@@ -86,6 +86,7 @@ import {
   getAppointmentTreatmentCatalog,
 } from '@core/types/treatment-catalog.types';
 import { isVideoCallAppointmentType } from '@core/types/appointment-guards.types';
+import { consultationDisabledMessage } from '@utils/opd-controls.util';
 import { withBookableFlag } from '@utils/bookable-services.util';
 import {
   APPOINTMENT_TERMINAL_STATUSES,
@@ -2884,6 +2885,23 @@ export class AppointmentsService {
           };
         }
       }
+    }
+
+    // Video switch (clinic opdControls AND the doctor's override): this path writes the row
+    // itself (createAppointmentSafe), so it does not pass through the core booking check.
+    // A retry of an already-created proposal (above) still answers with that appointment.
+    if (
+      !(await this.coreAppointmentService.isConsultationTypeEnabled(
+        clinicId,
+        doctorId,
+        AppointmentType.VIDEO_CALL
+      ))
+    ) {
+      throw this.errors.validationError(
+        'type',
+        consultationDisabledMessage('VIDEO'),
+        'AppointmentsService.proposeVideoAppointment'
+      );
     }
 
     const firstSlot = dto.proposedSlots[0];

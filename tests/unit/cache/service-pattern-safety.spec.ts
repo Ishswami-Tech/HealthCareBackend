@@ -128,6 +128,7 @@ const SERVICE_PATTERNS: readonly ServicePattern[] = [
     file: 'services/ayurveda/services/ayurvedic-diagnosis.service.ts',
     template: '${DIAGNOSIS_CACHE_PREFIX}:patient:${clinicId}:${patientId}:*',
   },
+  { file: 'services/clinic/clinic.service.ts', template: 'clinic:app:*' },
   { file: 'libs/security/rate-limit/rate-limit.service.ts', template: 'rate_limit:${key}*' },
   { file: 'libs/core/rbac/rbac.service.ts', template: '${this.CACHE_PREFIX}user_roles:${userId}*' },
   { file: 'libs/core/rbac/rbac.service.ts', template: '${this.CACHE_PREFIX}role_permissions:*' },
@@ -142,11 +143,16 @@ const SERVICE_PATTERNS: readonly ServicePattern[] = [
  *
  * - global by design: RBAC role/permission definitions are shared by all clinics.
 
+ * - clinic.service.ts `clinic:app:*`: the public GET /clinics/app/:appName lookup, keyed by app
+ *   name (which a PUT may itself change), so a clinic update clears every clinic's entry. Clinic
+ *   updates are rare admin writes, the entries are cheap to rebuild, and the `app_name` tag
+ *   cleared next to it is just as wide.
  * - appointment-location.service.ts `locations:${domain}`, `location:*:${domain}`,
  *   `doctors:location:*:${domain}`, `stats:location:*:${domain}`: keyed by `domain` only, so one
  *   clinic's location change flushes every clinic; add the clinic id to the key and the pattern.
  */
 const KNOWN_BROAD_SERVICE_PATTERNS: ReadonlySet<string> = new Set([
+  'clinic:app:*',
   'locations:${domain}',
   'location:*:${domain}',
   'doctors:location:*:${domain}',

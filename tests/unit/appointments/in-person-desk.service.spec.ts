@@ -244,6 +244,32 @@ describe('InPersonDeskService.registerWalkIn', () => {
     );
   });
 
+  it('in-person consultations switched off (clinic, or this doctor): 400 saying so, nothing booked', async () => {
+    for (const clinicSettings of [
+      { appointmentSettings: { opdControls: { generalConsultationEnabled: false } } },
+      {
+        appointmentSettings: {
+          doctorConsultationControls: { 'doc-1': { generalConsultationEnabled: false } },
+        },
+      },
+      // The doctor's override never re-enables what the clinic turned off.
+      {
+        appointmentSettings: {
+          opdControls: { generalConsultationEnabled: false },
+          doctorConsultationControls: { 'doc-1': { generalConsultationEnabled: true } },
+        },
+      },
+    ]) {
+      const w = build({ clinicSettings });
+      await expect(
+        w.service.registerWalkIn({ patientId: 'pat-1' }, CLINIC, RECEPTION)
+      ).rejects.toThrow('In-person consultations are currently disabled for this doctor or clinic');
+      expect(w.appointments.getDoctorAvailability).not.toHaveBeenCalled();
+      expect(w.appointments.createAppointment).not.toHaveBeenCalled();
+      expect(w.checkIns.checkInManually).not.toHaveBeenCalled();
+    }
+  });
+
   it('refuses a walk-in without an active in-person plan: nothing booked, no check-in', async () => {
     const w = build({ plan: null });
     await expect(
