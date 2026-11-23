@@ -16,8 +16,35 @@ import {
   IsBoolean,
   IsObject,
   Matches,
+  registerDecorator,
+  type ValidationArguments,
+  type ValidationOptions,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
+import { findOpdControlsErrors } from '@utils/opd-controls.util';
+
+/**
+ * The OPD switches inside `settings.appointmentSettings` (opdControls, doctorConsultationControls)
+ * are booleans (plus a short `pauseReason`): "false", 0 or "off" are refused with a 400 naming
+ * the field instead of being coerced. Unknown keys are dropped by the service, not refused.
+ */
+function HasValidOpdControls(validationOptions?: ValidationOptions): PropertyDecorator {
+  return (target: object, propertyKey: string | symbol): void => {
+    registerDecorator({
+      name: 'hasValidOpdControls',
+      target: target.constructor,
+      propertyName: String(propertyKey),
+      options: {
+        message: (args: ValidationArguments): string =>
+          findOpdControlsErrors(args.value).slice(0, 5).join('; '),
+        ...validationOptions,
+      },
+      validator: {
+        validate: (value: unknown): boolean => findOpdControlsErrors(value).length === 0,
+      },
+    });
+  };
+}
 
 /** "  text  " -> "text"; non-strings pass through untouched for the type validator to reject. */
 const trimString = ({ value }: { value: unknown }): unknown =>
@@ -537,6 +564,7 @@ export class CreateClinicDto {
   })
   @IsOptional()
   @IsObject()
+  @HasValidOpdControls()
   settings?: Record<string, unknown>;
 
   @ApiPropertyOptional({
@@ -848,6 +876,7 @@ export class UpdateClinicDto {
   })
   @IsOptional()
   @IsObject()
+  @HasValidOpdControls()
   settings?: Record<string, unknown>;
 
   @ApiPropertyOptional({

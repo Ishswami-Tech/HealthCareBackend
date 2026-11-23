@@ -45,6 +45,11 @@ import {
   visitMinutesForType,
 } from '@utils/visit-duration.util';
 import {
+  consultationDisabledMessage,
+  isConsultationKindEnabled,
+  resolveConsultationControls,
+} from '@utils/opd-controls.util';
+import {
   intersectSessionLayers,
   LEGACY_DEFAULT_WORKING_HOURS,
 } from '@services/appointments/core/session-layers.util';
@@ -489,9 +494,9 @@ export class CoreAppointmentService {
         return {
           success: false,
           error: 'VALIDATION_ERROR',
-          message: isVideoCallAppointmentType(createDto.type)
-            ? 'Video consultations are currently disabled for this doctor or clinic'
-            : 'In-person consultations are currently disabled for this doctor or clinic',
+          message: consultationDisabledMessage(
+            isVideoCallAppointmentType(createDto.type) ? 'VIDEO' : 'IN_PERSON'
+          ),
           metadata: {
             processingTime: Date.now() - startTime,
           },
@@ -1029,12 +1034,14 @@ export class CoreAppointmentService {
 
   /**
    * Whether `type` (only VIDEO_CALL / IN_PERSON are gated; any other type is always allowed) may
-   * be booked right now: a per-doctor override in
-   * appointmentSettings.doctorConsultationControls[doctorId], falling back to the clinic-wide
-   * appointmentSettings.opdControls default, both defaulting to enabled when unset. Same
-   * resolution the calendar/availability read already uses to decide which slots to show.
+   * be booked with `doctorId` right now: the clinic-wide switch in
+   * appointmentSettings.opdControls AND the doctor's override in
+   * appointmentSettings.doctorConsultationControls[doctorId], both on unless stored as `false`.
+   * An override only restricts; it never re-enables what the clinic turned off. Read fresh (no
+   * cache), so a switch takes effect on the next booking. Same resolution the availability read
+   * uses (opd-controls.util).
    */
-  private async isConsultationTypeEnabled(
+  async isConsultationTypeEnabled(
     clinicId: string,
     doctorId: string,
     type: string
@@ -1042,10 +1049,6 @@ export class CoreAppointmentService {
     if (!isVideoCallAppointmentType(type) && !isInPersonAppointmentType(type)) {
       return true;
     }
-    const key = isVideoCallAppointmentType(type)
-      ? 'videoConsultationEnabled'
-      : 'generalConsultationEnabled';
-
     const clinic = await this.databaseService.executeHealthcareRead<{
       settings: unknown;
     } | null>(async client => {
@@ -1060,25 +1063,10 @@ export class CoreAppointmentService {
       } as PrismaDelegateArgs);
     });
 
-    const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-      typeof value === 'object' && value !== null && !Array.isArray(value);
-    const settings = isPlainRecord(clinic?.settings) ? clinic.settings : {};
-    const appointmentSettings = isPlainRecord(settings['appointmentSettings'])
-      ? settings['appointmentSettings']
-      : {};
-    const opdControls = isPlainRecord(appointmentSettings['opdControls'])
-      ? appointmentSettings['opdControls']
-      : isPlainRecord(appointmentSettings['opdControl'])
-        ? appointmentSettings['opdControl']
-        : {};
-    const doctorControlMap = isPlainRecord(appointmentSettings['doctorConsultationControls'])
-      ? appointmentSettings['doctorConsultationControls']
-      : {};
-    const doctorControl = isPlainRecord(doctorControlMap[doctorId])
-      ? doctorControlMap[doctorId]
-      : {};
-
-    return Boolean(doctorControl[key] ?? opdControls[key] ?? true);
+    return isConsultationKindEnabled(
+      resolveConsultationControls(clinic?.settings, doctorId),
+      isVideoCallAppointmentType(type) ? 'VIDEO' : 'IN_PERSON'
+    );
   }
 
   /**
@@ -2170,16 +2158,12 @@ export class CoreAppointmentService {
           emergencyOnly = Boolean(
             clinicOpdControls['emergencyOnly'] ?? doctorControl['emergencyOnly'] ?? false
           );
-          generalConsultationEnabled = Boolean(
-            doctorControl['generalConsultationEnabled'] ??
-            clinicOpdControls['generalConsultationEnabled'] ??
-            true
-          );
-          videoConsultationEnabled = Boolean(
-            doctorControl['videoConsultationEnabled'] ??
-            clinicOpdControls['videoConsultationEnabled'] ??
-            true
-          );
+          // Clinic switch AND doctor override (an override never re-enables a clinic "off"):
+          // the same resolution the booking enforces (isConsultationTypeEnabled).
+          ({ generalConsultationEnabled, videoConsultationEnabled } = resolveConsultationControls(
+            clinicSettings,
+            doctorId
+          ));
           pauseReason =
             (typeof doctorControl['pauseReason'] === 'string'
               ? doctorControl['pauseReason']
@@ -2364,6 +2348,40 @@ export class CoreAppointmentService {
                     : doctorPaused
                       ? 'Doctor consultation is temporarily paused'
                       : 'Consultation is currently disabled'),
+              };
+            }
+
+            // The requested kind alone is switched off (the other is still bookable): offer no
+            // slot for it, so the grid never shows a time the booking would refuse.
+            const requestedKind = isVideoCallAppointmentType(_context?.appointmentType)
+              ? 'VIDEO'
+              : isInPersonAppointmentType(_context?.appointmentType)
+                ? 'IN_PERSON'
+                : null;
+            if (
+              requestedKind &&
+              !isConsultationKindEnabled(
+                { generalConsultationEnabled, videoConsultationEnabled },
+                requestedKind
+              )
+            ) {
+              const disabledMessage = consultationDisabledMessage(requestedKind);
+              return {
+                doctorId,
+                date,
+                available: false,
+                availableSlots: [],
+                bookedSlots: [],
+                workingHours,
+                restrictions: {
+                  clinicPaused,
+                  doctorPaused,
+                  emergencyOnly,
+                  generalConsultationEnabled,
+                  videoConsultationEnabled,
+                  reason: disabledMessage,
+                },
+                message: disabledMessage,
               };
             }
 

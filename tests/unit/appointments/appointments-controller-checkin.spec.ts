@@ -740,3 +740,71 @@ describe('AppointmentsController.scanLocationQRAndCheckIn (deprecated, delegates
     expectNothingRecorded(w);
   });
 });
+
+/**
+ * The clinic switched QR self check-in off (appointmentSettings.opdControls.qrCheckInEnabled):
+ * a patient can no longer check themself in by ANY route (poster / desk-code scan, or the
+ * deprecated force-check-in with coordinates): QR_CHECK_IN_DISABLED, nothing recorded.
+ * Reception's manual check-in keeps working.
+ */
+describe('QR self check-in switched off for the clinic', () => {
+  let w: World;
+
+  beforeEach(() => {
+    w = world();
+    w.db.insert('clinic', {
+      id: CLINIC,
+      settings: { appointmentSettings: { opdControls: { qrCheckInEnabled: false } } },
+    });
+    w.db.insert('appointment', inPersonAppointment());
+  });
+
+  it('patient QR scan: 400 QR_CHECK_IN_DISABLED, nothing recorded', async () => {
+    const error = await rejection(
+      w.controller.scanLocationQRAndCheckIn(scanDto(), req('PATIENT', 'user-patient'))
+    );
+    expect(error.getStatus()).toBe(400);
+    expect(error.getResponse()).toMatchObject({ code: 'QR_CHECK_IN_DISABLED' });
+    expectNothingRecorded(w);
+  });
+
+  it('patient force-check-in with coordinates at the desk: the same refusal', async () => {
+    const error = await rejection(
+      w.controller.forceCheckInAppointment(
+        'appt-1',
+        forceDto({ coordinates: northOfClinic(5) }),
+        req('PATIENT', 'user-patient')
+      )
+    );
+    expect(error.getStatus()).toBe(400);
+    expect(error.getResponse()).toMatchObject({ code: 'QR_CHECK_IN_DISABLED' });
+    expectNothingRecorded(w);
+  });
+
+  it('reception manual check-in is still allowed', async () => {
+    w.db.insert('receptionist', {
+      userId: 'user-reception',
+      locationId: 'loc-1',
+      location: { clinicId: CLINIC },
+    });
+    const result = await w.controller.forceCheckInAppointment(
+      'appt-1',
+      forceDto(),
+      req('RECEPTIONIST', 'user-reception')
+    );
+    expect(result.success).toBe(true);
+    expectCheckedIn(w);
+  });
+
+  it('switched back on (explicit true), the patient scan goes through again', async () => {
+    w.db.rows('clinic')[0]!['settings'] = {
+      appointmentSettings: { opdControls: { qrCheckInEnabled: true } },
+    };
+    const result = await w.controller.scanLocationQRAndCheckIn(
+      scanDto(),
+      req('PATIENT', 'user-patient')
+    );
+    expect(result.success).toBe(true);
+    expectCheckedIn(w);
+  });
+});

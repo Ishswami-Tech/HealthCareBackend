@@ -686,6 +686,9 @@ export class ClinicController {
   // GET /clinics/:id caches under tags 'clinics' and 'clinic:{id}' (1 h, stale-while-revalidate);
   // without clearing them here the admin's reload right after Save, and every booking screen,
   // kept reading the old settings (e.g. the in-person / video / QR switches) until revalidation.
+  // ClinicService.updateClinic additionally flushes every cached read of the clinic itself
+  // (tags `clinic:{id}`, bare `user_clinic`, `app_name`, keys `clinic:app:*`), independent of the
+  // clinic header a super admin sends.
   @InvalidateCache({ patterns: [], tags: ['user_clinic', 'clinics', 'clinic:{id}'] })
   @ApiOperation({
     summary: 'Update a clinic',
@@ -735,14 +738,23 @@ export class ClinicController {
 
       this.logger.log(`Updating clinic ${id} by user ${userId}`);
 
-      await this.assertClinicAccess(req, id);
-
-      const result = await this.clinicService.updateClinic(id, {
-        ...updateClinicDto,
-        ...(updateClinicDto.communicationConfig && {
-          communicationConfig: updateClinicDto.communicationConfig,
-        }),
+      // Write access is stricter than read access (assertClinicAccess): SUPER_ADMIN any clinic,
+      // CLINIC_ADMIN only a clinic they belong to, never via the configured-clinic allowance.
+      await this.clinicService.assertCanUpdateClinic(id, {
+        userId,
+        ...(req.user?.role ? { role: String(req.user.role) } : {}),
       });
+
+      const result = await this.clinicService.updateClinic(
+        id,
+        {
+          ...updateClinicDto,
+          ...(updateClinicDto.communicationConfig && {
+            communicationConfig: updateClinicDto.communicationConfig,
+          }),
+        },
+        { userId, ...(req.user?.role ? { role: String(req.user.role) } : {}) }
+      );
 
       this.logger.log(`Clinic ${id} updated successfully`);
       return toSafeClinicResponse(result);

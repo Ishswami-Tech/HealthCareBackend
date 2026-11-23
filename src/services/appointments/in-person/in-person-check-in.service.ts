@@ -29,6 +29,10 @@ import { Role } from '@core/types/enums.types';
 import { LocationQrService } from '@utils/QR';
 import { formatDateKeyInIST } from '@utils/date-time.util';
 import {
+  isLocationRequiredForQrCheckIn as clinicRequiresQrLocation,
+  isQrCheckInEnabled as clinicAllowsQrCheckIn,
+} from '@utils/opd-controls.util';
+import {
   IN_PERSON_TERMINAL_STAGES,
   SCAN_FAILURE_MESSAGES,
   deriveInPersonStage,
@@ -245,8 +249,7 @@ export class InPersonCheckInService {
    * high-volume clinic turns it on. Defaults to enabled when unset.
    */
   private async isQrCheckInEnabled(clinicId: string): Promise<boolean> {
-    const opdControls = await this.readOpdControls(clinicId);
-    return Boolean(opdControls['qrCheckInEnabled'] ?? true);
+    return clinicAllowsQrCheckIn(await this.readClinicSettings(clinicId));
   }
 
   /**
@@ -257,11 +260,25 @@ export class InPersonCheckInService {
    * so a photographed poster cannot check anyone in from elsewhere.
    */
   private async isLocationRequiredForQrCheckIn(clinicId: string): Promise<boolean> {
-    const opdControls = await this.readOpdControls(clinicId);
-    return Boolean(opdControls['requireLocationForQrCheckIn'] ?? true);
+    return clinicRequiresQrLocation(await this.readClinicSettings(clinicId));
   }
 
-  private async readOpdControls(clinicId: string): Promise<Record<string, unknown>> {
+  /**
+   * A patient checking THEMSELF in by any route (the QR/desk-code scan, or the deprecated
+   * POST /appointments/:id/force-check-in with coordinates) needs the clinic's QR self check-in
+   * switch on; otherwise QR_CHECK_IN_DISABLED (400) and reception checks them in. Staff are never
+   * refused here: reception's manual check-in is always allowed.
+   */
+  async assertPatientSelfCheckInAllowed(clinicId: string, actor: InPersonActor): Promise<void> {
+    if (String(actor.role ?? '').toUpperCase() !== String(Role.PATIENT)) return;
+    if (await this.isQrCheckInEnabled(clinicId)) return;
+    return this.refuse(
+      { clinicId, actor, method: 'QR', locationId: null, appointment: null },
+      'QR_CHECK_IN_DISABLED'
+    );
+  }
+
+  private async readClinicSettings(clinicId: string): Promise<unknown> {
     const clinic = await this.databaseService.executeHealthcareRead<{
       settings: unknown;
     } | null>(async client => {
@@ -275,15 +292,7 @@ export class InPersonCheckInService {
         select: { settings: true } as PrismaDelegateArgs,
       } as PrismaDelegateArgs);
     });
-    const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
-      typeof value === 'object' && value !== null && !Array.isArray(value);
-    const settings = isPlainRecord(clinic?.settings) ? clinic.settings : {};
-    const appointmentSettings = isPlainRecord(settings['appointmentSettings'])
-      ? settings['appointmentSettings']
-      : {};
-    return isPlainRecord(appointmentSettings['opdControls'])
-      ? appointmentSettings['opdControls']
-      : {};
+    return clinic?.settings;
   }
 
   /** Patient scans the poster of the location they booked. */

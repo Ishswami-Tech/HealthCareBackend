@@ -19,6 +19,12 @@ import {
 } from '@utils/walk-in-plan-policy.util';
 import { summarizeStockLevels, type StockLevelSummary } from '@utils/stock-level.util';
 import {
+  diffOpdControls,
+  mergeOpdControlsPatch,
+  sanitizeOpdControlsSettings,
+  type OpdControlChange,
+} from '@utils/opd-controls.util';
+import {
   HttpStatus,
   Injectable,
   Optional,
@@ -96,6 +102,12 @@ export function parseAgeRange(value: string | undefined): { min: number; max: nu
 /** Keys of the clinic form that are not Clinic columns and must never reach prisma.update. */
 const CLINIC_LOCATION_FIELDS = ['city', 'state', 'country', 'zipCode'] as const;
 const CLINIC_SETTINGS_FIELDS = ['operatingHours', 'status', 'type'] as const;
+
+/** Who is updating a clinic (PUT /clinics/:id), for the audit trail of the OPD switches. */
+export interface ClinicUpdateActor {
+  userId: string;
+  role?: string;
+}
 
 /**
  * One-level deep merge of the stored clinic settings with the incoming patch: nested objects are
@@ -178,11 +190,14 @@ export class ClinicService {
       // Patient-bookable services: a list of known, active catalog treatment types.
       // Working days (weekend booking) and the plan-less walk-in rule: see their utils.
       // Doctor WhatsApp summary timing (morning time, minutes before each window).
-      sanitizedSettings['appointmentSettings'] = sanitizeDoctorSummarySettings(
-        sanitizeWalkInPlanSettings(
-          sanitizeWorkingDaysSetting(
-            sanitizeBookableTreatmentTypesSetting(
-              sanitizeVisitDurationSettings(appointmentSettings)
+      // OPD switches (opdControls, doctorConsultationControls): booleans only, unknown keys dropped.
+      sanitizedSettings['appointmentSettings'] = sanitizeOpdControlsSettings(
+        sanitizeDoctorSummarySettings(
+          sanitizeWalkInPlanSettings(
+            sanitizeWorkingDaysSetting(
+              sanitizeBookableTreatmentTypesSetting(
+                sanitizeVisitDurationSettings(appointmentSettings)
+              )
             )
           )
         )
@@ -901,7 +916,8 @@ export class ClinicService {
           defaultNumber?: string;
         };
       };
-    }
+    },
+    actor?: ClinicUpdateActor
   ): Promise<ClinicResponseDto> {
     try {
       // Extract communicationConfig from data
@@ -946,12 +962,20 @@ export class ClinicService {
           )
         : null;
       const mergedSettings = settingsToMerge
-        ? mergeDoctorSummaryPatch(
+        ? mergeOpdControlsPatch(
             existing?.settings,
-            mergeClinicSettings(existing?.settings, settingsToMerge),
+            mergeDoctorSummaryPatch(
+              existing?.settings,
+              mergeClinicSettings(existing?.settings, settingsToMerge),
+              settingsToMerge
+            ),
             settingsToMerge
           )
         : undefined;
+      // Which OPD switches (QR check-in, video, in-person, pause...) this save actually changes.
+      const opdControlChanges: OpdControlChange[] = mergedSettings
+        ? diffOpdControls(existing?.settings, mergedSettings)
+        : [];
 
       // Use executeHealthcareWrite for update with full optimization layers
       const clinic = await this.databaseService.executeHealthcareWrite<Clinic>(
@@ -973,15 +997,22 @@ export class ClinicService {
           } as PrismaDelegateArgs);
         },
         {
-          userId: 'system',
+          userId: actor?.userId || 'system',
           clinicId: id,
           resourceType: 'CLINIC',
           operation: 'UPDATE',
           resourceId: id,
-          userRole: 'system',
-          details: { updateFields: Object.keys(data) },
+          userRole: actor?.role || 'system',
+          details: {
+            updateFields: Object.keys(data),
+            ...(opdControlChanges.length > 0 && { opdControlChanges }),
+          },
         }
       );
+
+      if (opdControlChanges.length > 0) {
+        await this.recordOpdControlChanges(id, opdControlChanges, actor);
+      }
 
       if (Object.keys(locationPatch).length > 0) {
         await this.updateMainLocationAddress(id, locationPatch);
@@ -1109,6 +1140,7 @@ export class ClinicService {
           clinicInPersonMinutesCacheKey(clinic.id),
         ];
         await Promise.all(cacheKeys.map(key => this.cacheService!.delete(key)));
+        await this.invalidateClinicReadCaches(clinic.id);
         // Appointment settings (working days, hours, visit length) shape the slot grid: a cached
         // grid would keep offering a day the clinic just closed.
         if (settingsToMerge && 'appointmentSettings' in settingsToMerge) {
@@ -1126,7 +1158,7 @@ export class ClinicService {
         source: 'ClinicService',
         version: '1.0.0',
         clinicId: clinic.id,
-        userId: 'system',
+        userId: actor?.userId || 'system',
         metadata: {
           name: clinic.name,
           subdomain: (clinic as { subdomain?: string }).subdomain,
@@ -1683,6 +1715,205 @@ export class ClinicService {
       );
       throw error;
     }
+  }
+
+  /**
+   * Who may change a clinic (PUT /clinics/:id, including its OPD switches): SUPER_ADMIN for any
+   * clinic, CLINIC_ADMIN only for a clinic they belong to (primary clinic, clinic membership, an
+   * active unexpired role in it, or a ClinicAdmin row: the same membership RbacGuard validates).
+   * Every other role is refused (403).
+   *
+   * Deliberately NOT getClinicById's read isolation: that also lets anyone read the
+   * env-configured clinic and the clinic named by the request context, which is right for a
+   * read but would let an admin of clinic B edit clinic A. Read fresh from the database (no
+   * cache), so a revoked assignment stops the next write.
+   */
+  async assertCanUpdateClinic(
+    targetClinicId: string,
+    actor: { userId?: string; role?: string }
+  ): Promise<void> {
+    const role = String(actor.role ?? '').toUpperCase();
+    if (role === String(Role.SUPER_ADMIN)) return;
+    if (role !== String(Role.CLINIC_ADMIN) || !actor.userId) {
+      throw new ForbiddenException('Only a super admin or the clinic admin can change a clinic');
+    }
+    const userId = actor.userId;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      targetClinicId
+    );
+
+    const access = await this.databaseService.executeHealthcareRead<{
+      clinicId: string | null;
+      member: boolean;
+    }>(async client => {
+      const typedClient = client as unknown as PrismaTransactionClientWithDelegates;
+      const clinic = (await typedClient.clinic.findFirst({
+        where: (isUuid
+          ? { id: targetClinicId }
+          : { clinicId: targetClinicId }) as PrismaDelegateArgs,
+        select: { id: true } as PrismaDelegateArgs,
+      } as PrismaDelegateArgs)) as { id: string } | null;
+      if (!clinic) return { clinicId: null, member: false };
+
+      const now = new Date();
+      const [membership, activeRole, adminRow] = await Promise.all([
+        typedClient.user.findFirst({
+          where: {
+            id: userId,
+            OR: [{ primaryClinicId: clinic.id }, { clinics: { some: { id: clinic.id } } }],
+          } as PrismaDelegateArgs,
+          select: { id: true } as PrismaDelegateArgs,
+        } as PrismaDelegateArgs),
+        typedClient.userRole.findFirst({
+          where: {
+            userId,
+            clinicId: clinic.id,
+            isActive: true,
+            revokedAt: null,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          } as PrismaDelegateArgs,
+          select: { id: true } as PrismaDelegateArgs,
+        } as PrismaDelegateArgs),
+        typedClient.clinicAdmin.findFirst({
+          where: { userId, clinicId: clinic.id } as PrismaDelegateArgs,
+          select: { id: true } as PrismaDelegateArgs,
+        } as PrismaDelegateArgs),
+      ]);
+      return { clinicId: clinic.id, member: Boolean(membership || activeRole || adminRow) };
+    });
+
+    if (!access.clinicId) throw new NotFoundException('Clinic not found');
+    if (!access.member) {
+      void this.loggingService.log(
+        LogType.SECURITY,
+        LogLevel.WARN,
+        'Clinic update refused: the clinic admin does not belong to this clinic',
+        'ClinicService.assertCanUpdateClinic',
+        { userId, targetClinicId: access.clinicId }
+      );
+      throw new ForbiddenException('You can only change the settings of your own clinic');
+    }
+  }
+
+  /**
+   * Every cached read of a clinic, after it was updated. The API runs as several replicas on one
+   * shared Dragonfly, so this goes through the shared cache (tags/patterns, which also clear each
+   * replica's L1), never a per-process map:
+   * - tag `clinic:{id}`: GET /clinics/:id, getClinicById, stats, operating hours;
+   * - tag `user_clinic`: GET /clinics/my-clinic, keyed per caller (not per clinic), so the bare
+   *   tag is flushed: it must not depend on which clinic header the writer (a super admin) sent;
+   * - tag `app_name` and keys `clinic:app:*`: the public GET /clinics/app/:appName lookup.
+   * Never throws (the cache facade logs and swallows failures; entries then expire by TTL).
+   */
+  private async invalidateClinicReadCaches(clinicId: string): Promise<void> {
+    if (!this.cacheService) return;
+    const cache = this.cacheService;
+    await Promise.all([
+      cache.invalidateCacheByTag(`clinic:${clinicId}`),
+      cache.invalidateCacheByTag('user_clinic'),
+      cache.invalidateCacheByTag('app_name'),
+      cache.invalidateCacheByPattern('clinic:app:*'),
+    ]).catch(() => undefined);
+  }
+
+  /**
+   * Audit trail of the OPD switches: who changed which switch from what to what. One AuditLog
+   * row (action CLINIC_OPD_CONTROLS_UPDATED, metadata.changes), an AUDIT log line and a
+   * `clinic.opd_controls.updated` event. The clinic update itself has already been saved, so a
+   * failure here is logged at ERROR and never turns the save into an error.
+   */
+  private async recordOpdControlChanges(
+    clinicId: string,
+    changes: OpdControlChange[],
+    actor?: ClinicUpdateActor
+  ): Promise<void> {
+    const actorUserId = actor?.userId && actor.userId !== 'anonymous' ? actor.userId : null;
+    const actorRole = actor?.role ?? null;
+    const description = changes
+      .map(
+        change =>
+          `${change.doctorId ? `doctor ${change.doctorId} ` : ''}${change.key}: ` +
+          `${String(change.from ?? 'default')} -> ${String(change.to ?? 'default')}`
+      )
+      .join('; ')
+      .slice(0, 2000);
+
+    void this.loggingService.log(
+      LogType.AUDIT,
+      LogLevel.INFO,
+      'Clinic OPD controls updated',
+      'ClinicService.updateClinic',
+      { clinicId, actorUserId, actorRole, changes }
+    );
+
+    if (actorUserId) {
+      try {
+        await this.databaseService.executeHealthcareWrite(
+          async client => {
+            const typedClient = client as unknown as PrismaTransactionClientWithDelegates & {
+              auditLog: { create: (input: PrismaDelegateArgs) => Promise<unknown> };
+            };
+            return await typedClient.auditLog.create({
+              data: {
+                userId: actorUserId,
+                action: 'CLINIC_OPD_CONTROLS_UPDATED',
+                description,
+                clinicId,
+                resourceType: 'CLINIC',
+                resourceId: clinicId,
+                metadata: {
+                  actorRole,
+                  changes: changes.map(change => ({
+                    scope: change.scope,
+                    doctorId: change.doctorId ?? null,
+                    key: change.key,
+                    from: change.from,
+                    to: change.to,
+                  })),
+                },
+              } as PrismaDelegateArgs,
+            } as PrismaDelegateArgs);
+          },
+          {
+            userId: actorUserId,
+            userRole: actorRole ?? 'unknown',
+            clinicId,
+            resourceType: 'AUDIT_LOG',
+            operation: 'CREATE',
+            resourceId: clinicId,
+            details: { action: 'CLINIC_OPD_CONTROLS_UPDATED' },
+            // Audit rows are write-only, never read back through the cache.
+            skipCacheInvalidation: true,
+          }
+        );
+      } catch (error) {
+        void this.loggingService.log(
+          LogType.ERROR,
+          LogLevel.ERROR,
+          'Failed to write the audit row for a clinic OPD controls change',
+          'ClinicService.updateClinic',
+          {
+            clinicId,
+            actorUserId,
+            changes,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        );
+      }
+    }
+
+    void this.eventService.emitEnterprise('clinic.opd_controls.updated', {
+      eventId: `clinic-opd-controls-${clinicId}-${Date.now()}`,
+      eventType: 'clinic.opd_controls.updated',
+      category: EventCategory.AUDIT,
+      priority: EventPriority.HIGH,
+      timestamp: nowIso(),
+      source: 'ClinicService',
+      version: '1.0.0',
+      clinicId,
+      ...(actorUserId && { userId: actorUserId }),
+      metadata: { actorRole, changes },
+    });
   }
 
   async getClinicByAppName(appName: string): Promise<ClinicResponseDto> {

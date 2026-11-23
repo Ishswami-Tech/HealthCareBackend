@@ -34,6 +34,7 @@ import {
   nowIso,
 } from '@utils/date-time.util';
 import { isBookableDay } from '@utils/clinic-working-days.util';
+import { consultationDisabledMessage, resolveConsultationControls } from '@utils/opd-controls.util';
 import {
   PLAN_WAIVER_METADATA_KEY,
   type PlanWaiver,
@@ -432,6 +433,16 @@ export class InPersonDeskService implements OnModuleInit {
     clinicId: string,
     actor: InPersonActor
   ): Promise<string> {
+    // In-person switched off for the clinic or this doctor: say so (400), instead of the empty
+    // slot grid reading as "no free slot today" (409). The booking refuses it too.
+    const consultation = resolveConsultationControls(
+      await this.clinicSettingsOf(clinicId),
+      doctorId
+    );
+    if (!consultation.generalConsultationEnabled) {
+      throw new BadRequestException(consultationDisabledMessage('IN_PERSON'));
+    }
+
     const today = formatDateKeyInIST(new Date());
     const candidates = await this.nextFreeSlotsToday(doctorId, today, clinicId, locationId, actor);
     if (candidates.length === 0) {
