@@ -119,6 +119,7 @@ export class CacheProviderFactory {
       lRange: () => Promise.resolve([]),
       lLen: () => Promise.resolve(0),
       lTrim: () => Promise.resolve('OK'),
+      trimExpiredListEntries: () => Promise.resolve({ examined: 0, removed: 0, done: true }),
       sAdd: () => Promise.resolve(0),
       sMembers: () => Promise.resolve([]),
       sRem: () => Promise.resolve(0),

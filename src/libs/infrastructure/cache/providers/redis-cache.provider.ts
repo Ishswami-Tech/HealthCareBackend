@@ -12,6 +12,8 @@ import type {
   RateLimitResult,
   CacheRateLimitConfig,
   RateLimitOptions,
+  IListTrimOptions,
+  IListTrimResult,
 } from '@core/types';
 import { RedisService } from '../redis/redis.service';
 
@@ -277,6 +279,10 @@ export class RedisCacheProvider implements IAdvancedCacheProvider {
 
   async lTrim(key: string, start: number, stop: number): Promise<string> {
     return this.redisService.lTrim(key, start, stop);
+  }
+
+  async trimExpiredListEntries(key: string, options: IListTrimOptions): Promise<IListTrimResult> {
+    return this.redisService.trimExpiredListEntries(key, options);
   }
 
   // Set operations

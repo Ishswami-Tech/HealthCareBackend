@@ -24,10 +24,12 @@ import {
   type PaginatedLogsResult,
   type PaginatedEventsResult,
 } from '@core/types/logging.types';
+import type { IListTrimOptions, IListTrimResult } from '@core/types/cache.types';
 import type { PrismaDelegateArgs } from '@core/types/prisma.types';
 
 import { AsyncLocalStorage } from 'async_hooks';
 import { redactLogMetadata, redactText } from '@infrastructure/logging/log-redaction.util';
+import { readLogList, trimExpiredLogEntries } from '@infrastructure/logging/log-ring-buffer.util';
 import { PaginationMetaDto } from '@dtos/common-response.dto';
 import { calculatePagination } from '@infrastructure/database/query/query.utils';
 
@@ -61,8 +63,25 @@ type LoggingCacheServiceLike = {
   rPush: (key: string, ...values: string[]) => Promise<number>;
   lTrim: (key: string, start: number, stop: number) => Promise<unknown>;
   lRange: (key: string, start: number, stop: number) => Promise<string[]>;
+  trimExpiredListEntries: (key: string, options: IListTrimOptions) => Promise<IListTrimResult>;
   expire?: (key: string, seconds: number) => Promise<number>;
 };
+
+/**
+ * Lower-case markers of a health-check log entry, which the Logger UI keeps for 4 h instead of
+ * 72 h. Used both when reading (isHealthCheckLogEntry) and by the server-side retention trim.
+ */
+const HEALTH_CHECK_LOG_MARKERS: readonly string[] = [
+  'health check',
+  'get /health',
+  'get /api/health',
+  'healthmonitor',
+  'health monitor',
+  'databasehealthmonitor',
+  'logginghealthmonitor',
+  'heartbeat',
+  'healthcheck',
+];
 
 type LogEntryLike = {
   message?: unknown;
@@ -335,34 +354,7 @@ export class LoggingService implements OnApplicationShutdown {
       .join(' ')
       .toLowerCase();
 
-    return [
-      'health check',
-      'get /health',
-      'get /api/health',
-      'healthmonitor',
-      'health monitor',
-      'databasehealthmonitor',
-      'logginghealthmonitor',
-      'heartbeat',
-      'healthcheck',
-    ].some(pattern => combinedText.includes(pattern));
-  }
-
-  private getLogEntryTimestamp(logEntry: LogEntryLike): number {
-    const topLevelTimestamp = logEntry['timestamp'];
-    const metadataTimestamp = (logEntry['metadata'] as Record<string, unknown> | undefined)?.[
-      'timestamp'
-    ];
-
-    const timestampValue =
-      typeof topLevelTimestamp === 'string'
-        ? topLevelTimestamp
-        : typeof metadataTimestamp === 'string'
-          ? metadataTimestamp
-          : '';
-
-    const parsedTime = new Date(timestampValue).getTime();
-    return Number.isNaN(parsedTime) ? 0 : parsedTime;
+    return HEALTH_CHECK_LOG_MARKERS.some(pattern => combinedText.includes(pattern));
   }
 
   private async cleanupExpiredLogCache(force = false): Promise<void> {
@@ -382,54 +374,16 @@ export class LoggingService implements OnApplicationShutdown {
 
     this.logRetentionCleanupPromise = (async () => {
       try {
-        const cachedLogs = (await cacheService.lRange('logs', 0, -1)) || [];
-        if (cachedLogs.length === 0) {
-          this.lastLogRetentionCleanupAt = Date.now();
-          return;
-        }
-
-        // Parsing all 10000 entries synchronously in one pass blocks the event
-        // loop for the entire duration (confirmed: this is what was causing the
-        // multi-second stalls across unrelated concurrent requests whenever this
-        // 5-minute cleanup happened to fire mid-request). Chunking with a
-        // setImmediate yield between batches keeps each blocking slice small
-        // enough that other pending request handlers still get a turn.
-        const CHUNK_SIZE = 500;
-        const retainedLogs: string[] = [];
-        for (let i = 0; i < cachedLogs.length; i += CHUNK_SIZE) {
-          const chunk = cachedLogs.slice(i, i + CHUNK_SIZE);
-          for (const logJson of chunk) {
-            try {
-              const parsed = JSON.parse(logJson) as Record<string, unknown>;
-              const timestamp = this.getLogEntryTimestamp(parsed);
-              if (timestamp === 0) {
-                retainedLogs.push(logJson);
-                continue;
-              }
-
-              const retentionMs = this.isHealthCheckLogEntry(parsed)
-                ? this.healthLogRetentionMs
-                : this.generalLogRetentionMs;
-
-              if (Date.now() - timestamp < retentionMs) {
-                retainedLogs.push(logJson);
-              }
-            } catch {
-              retainedLogs.push(logJson);
-            }
-          }
-          if (i + CHUNK_SIZE < cachedLogs.length) {
-            await new Promise<void>(resolve => setImmediate(resolve));
-          }
-        }
-
-        if (retainedLogs.length !== cachedLogs.length) {
-          await cacheService.del('logs');
-          if (retainedLogs.length > 0) {
-            await cacheService.rPush('logs', ...retainedLogs);
-            await cacheService.lTrim('logs', -10000, -1);
-          }
-        }
+        // Same rules as before (72 h for every entry, 4 h for health-check entries), applied on
+        // the cache server in small atomic windows instead of reading the whole list (~5 MB)
+        // into this process and writing it back: that reply blocked every other command on the
+        // shared cache connection.
+        const nowMs = Date.now();
+        await trimExpiredLogEntries(cacheService, 'logs', {
+          cutoffIso: new Date(nowMs - this.generalLogRetentionMs).toISOString(),
+          markerCutoffIso: new Date(nowMs - this.healthLogRetentionMs).toISOString(),
+          markers: HEALTH_CHECK_LOG_MARKERS,
+        });
 
         this.lastLogRetentionCleanupAt = Date.now();
       } catch (error) {
@@ -438,6 +392,8 @@ export class LoggingService implements OnApplicationShutdown {
           this.lastLogRetentionCleanupAt = Date.now();
           return;
         }
+        // Retry at the next interval rather than on every log flush.
+        this.lastLogRetentionCleanupAt = Date.now();
         console.warn(`[LoggingService] Failed to clean up expired logs: ${errorMessage}`);
       } finally {
         this.logRetentionCleanupPromise = null;
@@ -675,7 +631,7 @@ export class LoggingService implements OnApplicationShutdown {
    * rejected log() and, because callers use `void log(...)`, surfaced as an
    * unhandled rejection that also lost the log entry.
    */
-  private safeStringify(value: unknown): string {
+  private safeStringify(value: unknown, fallback?: () => string): string {
     const seen = new WeakSet<object>();
     try {
       return JSON.stringify(value, (_key: string, item: unknown): unknown => {
@@ -691,8 +647,36 @@ export class LoggingService implements OnApplicationShutdown {
         return item;
       });
     } catch {
-      return JSON.stringify({ message: 'Log entry could not be serialised' });
+      return fallback
+        ? fallback()
+        : JSON.stringify({ message: 'Log entry could not be serialised' });
     }
+  }
+
+  /**
+   * Stand-in for a ring-buffer entry whose metadata could not be serialised. It keeps the entry's
+   * id, type, level, (already redacted) message, context and a trailing top-level `timestamp`, so
+   * the Logger UI still lists the line and log retention can age it out (an entry without a
+   * readable timestamp is never removed by age; see list-trim.util.ts). Only the metadata is
+   * dropped.
+   */
+  private buildUnserialisableLogEntry(entry: {
+    id: string;
+    type: LogType;
+    level: LogLevel;
+    message: string;
+    context: string;
+    timestamp: string;
+  }): string {
+    return JSON.stringify({
+      id: entry.id,
+      type: entry.type,
+      level: entry.level,
+      message: entry.message,
+      context: entry.context,
+      metadata: { serialisationError: 'Log metadata could not be serialised' },
+      timestamp: entry.timestamp,
+    });
   }
 
   /**
@@ -770,7 +754,9 @@ export class LoggingService implements OnApplicationShutdown {
     // Only WARN/ERROR, audit-relevant types and a sample of INFO reach the Dragonfly ring
     // buffer; DEBUG/VERBOSE never do (every line used to be written, at 6-10 lines/s idle).
     if (this.cacheService && passesLevelFilter && this.shouldPersistToCache(type, level)) {
-      this.enqueueLogWrite(this.safeStringify(logEntry));
+      this.enqueueLogWrite(
+        this.safeStringify(logEntry, () => this.buildUnserialisableLogEntry(logEntry))
+      );
     }
 
     // Level-gated operations below: terminal output, metrics, notifications.
@@ -1179,8 +1165,10 @@ export class LoggingService implements OnApplicationShutdown {
       try {
         if (this.cacheService) {
           if (hasActiveFilters) {
-            // Fetch the full ring buffer (capped at 10000, matching lTrim size in log()).
-            cachedLogs = (await this.cacheService.lRange('logs', 0, -1)) || [];
+            // The full ring buffer (capped at 10000, matching the lTrim in flushLogWriteBuffer),
+            // read in slices so other commands on the shared cache connection run in between
+            // instead of queuing behind one multi-megabyte reply.
+            cachedLogs = await readLogList(this.cacheService, 'logs');
           } else {
             // Paginated negative-index range:
             //   page 1 / limit 50 → (-50, -1)   = last 50 entries

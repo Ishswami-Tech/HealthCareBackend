@@ -604,6 +604,30 @@ export interface ICacheProvider {
  * @description Extended interface for advanced cache operations (rate limiting, metrics, advanced data structures)
  * Extends ICacheProvider with provider-specific advanced features
  */
+/** Options of IAdvancedCacheProvider.trimExpiredListEntries. */
+export interface IListTrimOptions {
+  /** Entries older than this ISO-8601 UTC time are removed. */
+  readonly cutoffIso: string;
+  /** Entries containing one of `markers` (case-insensitive) are removed once older than this. */
+  readonly markerCutoffIso?: string;
+  /** Lower-case substrings that give an entry the shorter `markerCutoffIso` retention. */
+  readonly markers?: readonly string[];
+  /** Index of the first entry this call inspects. */
+  readonly start: number;
+  /** Maximum number of entries this call inspects. */
+  readonly maxEntries: number;
+}
+
+/** Result of one IAdvancedCacheProvider.trimExpiredListEntries call. */
+export interface IListTrimResult {
+  /** Entries inspected (kept or removed) before the walk stopped. */
+  readonly examined: number;
+  /** Entries removed. */
+  readonly removed: number;
+  /** True when the rest of the list cannot hold expired entries, or the cache is not connected. */
+  readonly done: boolean;
+}
+
 export interface IAdvancedCacheProvider extends ICacheProvider {
   /**
    * Get cache metrics
@@ -692,6 +716,13 @@ export interface IAdvancedCacheProvider extends ICacheProvider {
   lRange(key: string, start: number, stop: number): Promise<string[]>;
   lLen(key: string): Promise<number>;
   lTrim(key: string, start: number, stop: number): Promise<string>;
+  /**
+   * Removes expired entries from one window of a time-ordered list of JSON entries, atomically on
+   * the cache server (see list-trim.util.ts for the rules). Returns what the call inspected and
+   * removed; `done` is true when nothing further down the list can be expired (or the cache is not
+   * connected), so the caller stops.
+   */
+  trimExpiredListEntries(key: string, options: IListTrimOptions): Promise<IListTrimResult>;
 
   // Set operations
   sAdd(key: string, ...members: string[]): Promise<number>;
