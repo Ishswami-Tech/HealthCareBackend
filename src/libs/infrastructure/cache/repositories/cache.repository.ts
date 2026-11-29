@@ -21,7 +21,9 @@ import { CacheProviderFactory } from '@infrastructure/cache/providers/cache-prov
 import {
   canDeleteKeysStrictly,
   canExtendExpiry,
+  canWriteTagIndexes,
   isProtectedKey,
+  type ITagIndexWriter,
 } from '@infrastructure/cache/utils/protected-keys.util';
 import { DELETE_BATCH_SIZE } from '@infrastructure/cache/utils/pattern-delete.util';
 import {
@@ -108,13 +110,19 @@ export class CacheRepository implements ICacheRepository {
     // Collection tags are also indexed per clinic so a clinic's write can invalidate only its
     // own lists (tag-scope.util.ts).
     const uniqueTags = expandRegistrationTags(tags.filter(Boolean), clinicId);
+    const tagSetTtl = ttl + TAG_SET_TTL_PADDING_SECONDS;
+
+    if (canWriteTagIndexes(provider)) {
+      await this.registerTagsInOneRoundTrip(provider, uniqueTags, versionedKey, tagSetTtl);
+      return;
+    }
 
     await Promise.all(
       uniqueTags.map(async tag => {
         try {
           const tagKey = this.getTagIndexKey(tag);
           await provider.sAdd(tagKey, versionedKey);
-          await this.extendTagSetExpiry(provider, tagKey, ttl + TAG_SET_TTL_PADDING_SECONDS);
+          await this.extendTagSetExpiry(provider, tagKey, tagSetTtl);
         } catch (error) {
           // Cache tag bookkeeping must never fail the source operation, but a missing index
           // entry means the entry cannot be invalidated by tag, so say so.
@@ -122,6 +130,27 @@ export class CacheRepository implements ICacheRepository {
         }
       })
     );
+  }
+
+  /** registerTags for a provider that writes every tag index in one pipelined round trip. */
+  private async registerTagsInOneRoundTrip(
+    provider: ITagIndexWriter,
+    tags: readonly string[],
+    versionedKey: string,
+    tagSetTtl: number
+  ): Promise<void> {
+    const tagKeys = tags.map(tag => this.getTagIndexKey(tag));
+    try {
+      const failed = new Set(await provider.addToTagIndexes(tagKeys, versionedKey, tagSetTtl));
+      tags.forEach((tag, index) => {
+        const tagKey = tagKeys[index];
+        if (tagKey !== undefined && failed.has(tagKey)) {
+          this.logBookkeepingFailure('Failed to register cache tag', tag, 'tag index write failed');
+        }
+      });
+    } catch (error) {
+      tags.forEach(tag => this.logBookkeepingFailure('Failed to register cache tag', tag, error));
+    }
   }
 
   /**

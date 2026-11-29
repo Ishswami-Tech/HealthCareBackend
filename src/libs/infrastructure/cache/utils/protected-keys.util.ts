@@ -145,6 +145,20 @@ export function canExtendExpiry(
   return 'extendExpiry' in provider && typeof provider.extendExpiry === 'function';
 }
 
+/**
+ * Registers a cache entry in several tag index sets (SADD + never-shortening expiry per set) in one
+ * round trip. Returns the tag keys that could not be written.
+ */
+export interface ITagIndexWriter {
+  addToTagIndexes(tagKeys: readonly string[], member: string, seconds: number): Promise<string[]>;
+}
+
+export function canWriteTagIndexes(
+  provider: ICacheProvider
+): provider is ICacheProvider & ITagIndexWriter {
+  return 'addToTagIndexes' in provider && typeof provider.addToTagIndexes === 'function';
+}
+
 export function canClearProtectedPatterns(
   provider: ICacheProvider
 ): provider is ICacheProvider & ProtectedPatternClearer {

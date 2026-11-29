@@ -238,3 +238,59 @@ describe('CacheRepository pattern invalidation', () => {
     );
   });
 });
+
+describe('CacheRepository tag registration round trips', () => {
+  it('registers every tag of a write in one pipelined round trip, in the same command order as before', async () => {
+    const { server, repository } = createStack();
+    server.wire.length = 0;
+
+    await repository.set('entry:a', 'x', { ttl: 300, tags: ['appointments', 'read'] });
+
+    expect(server.stats.pipelines).toBe(1);
+    const tagCommands = server.wire
+      .filter(command => command.name !== 'setex')
+      .map(command => `${command.name} ${command.args.join(' ')}`);
+    // Each tag set (including its `noclinic:` companion index, tag-scope.util.ts) gets SADD,
+    // EXPIRE NX, EXPIRE GT in that order.
+    const tagSets = ['appointments', 'noclinic:appointments', 'read', 'noclinic:read'];
+    expect(tagCommands).toEqual(
+      tagSets.flatMap(tag => [
+        `sadd ${PREFIX}cache:tag:${tag} entry:a:v1`,
+        `expire ${PREFIX}cache:tag:${tag} 360 NX`,
+        `expire ${PREFIX}cache:tag:${tag} 360 GT`,
+      ])
+    );
+    expect(await server.client.smembers('cache:tag:read')).toEqual(['entry:a:v1']);
+  });
+
+  it('falls back to read-then-extend for a set whose EXPIRE options the server rejects', async () => {
+    const { server, repository, warnings } = createStack();
+    server.failNext('expire', new Error('ERR syntax error'));
+
+    await repository.set('entry:a', 'x', { ttl: 300, tags: [TAG] });
+
+    expect(await server.client.ttl(TAG_KEY)).toBe(360);
+    expect(server.wire.some(command => command.name === 'ttl')).toBe(true);
+    expect(warnings()).toEqual([]);
+  });
+
+  it('reports a tag whose index could not be written, and still caches the entry', async () => {
+    const { server, repository, warnings } = createStack();
+    server.failNext('sadd', new Error('OOM command not allowed'));
+
+    await repository.set('entry:a', 'x', { ttl: 300, tags: [TAG] });
+
+    expect(server.has('entry:a:v1')).toBe(true);
+    expect(warnings()).toEqual(['Failed to register cache tag']);
+  });
+
+  it('writes nothing while the client is not connected, like the single-command path', async () => {
+    const { server, repository, warnings } = createStack();
+    server.setStatus('reconnecting');
+
+    await repository.set('entry:a', 'x', { ttl: 300, tags: [TAG] });
+
+    expect(server.stats.pipelines).toBe(0);
+    expect(warnings()).not.toContain('Failed to register cache tag');
+  });
+});

@@ -163,6 +163,14 @@ export class RedisCacheProvider implements IAdvancedCacheProvider {
     return this.redisService.extendExpiry(key, seconds);
   }
 
+  async addToTagIndexes(
+    tagKeys: readonly string[],
+    member: string,
+    seconds: number
+  ): Promise<string[]> {
+    return this.redisService.addToTagIndexes(tagKeys, member, seconds);
+  }
+
   async ping(): Promise<string> {
     return this.redisService.ping();
   }
