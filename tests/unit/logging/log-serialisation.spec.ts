@@ -99,3 +99,52 @@ describe('LoggingService.safeStringify', () => {
     expect(JSON.parse(logging.safeStringify(entry))).toEqual(entry);
   });
 });
+
+describe('LoggingService ring-buffer entry fallback', () => {
+  interface FallbackInternals {
+    safeStringify(value: unknown, fallback?: () => string): string;
+    buildUnserialisableLogEntry(entry: {
+      id: string;
+      type: string;
+      level: string;
+      message: string;
+      context: string;
+      timestamp: string;
+    }): string;
+  }
+  const service = Object.create(LoggingService.prototype) as unknown as FallbackInternals;
+  const unserialisable = {
+    toJSON: (): never => {
+      throw new Error('cannot serialise');
+    },
+  };
+
+  it('uses the caller fallback when serialisation throws, and the generic text otherwise', () => {
+    expect(service.safeStringify(unserialisable, () => 'fallback')).toBe('fallback');
+    expect(service.safeStringify(unserialisable)).toBe(
+      JSON.stringify({ message: 'Log entry could not be serialised' })
+    );
+    expect(service.safeStringify({ a: 1 }, () => 'fallback')).toBe('{"a":1}');
+  });
+
+  it('keeps the redacted message and ends with a top-level timestamp, so retention can age it out', () => {
+    const line = service.buildUnserialisableLogEntry({
+      id: 'log-1',
+      type: 'SYSTEM',
+      level: 'WARN',
+      message: 'Payment webhook failed',
+      context: 'BillingService',
+      timestamp: '2026-11-28T05:05:17.517Z',
+    });
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+
+    expect(parsed).toMatchObject({
+      id: 'log-1',
+      level: 'WARN',
+      message: 'Payment webhook failed',
+      context: 'BillingService',
+      timestamp: '2026-11-28T05:05:17.517Z',
+    });
+    expect(line).toMatch(/"timestamp":"2026-11-28T05:05:17\.517Z"}$/);
+  });
+});

@@ -12,7 +12,7 @@ import { ConfigService } from '@config/config.service';
 import { isCacheEnabled, getCacheProvider } from '@config/cache.config';
 import Redis from 'ioredis';
 import { LogType, LogLevel } from '@core/types';
-import type { LoggerLike } from '@core/types';
+import type { IListTrimOptions, IListTrimResult, LoggerLike } from '@core/types';
 import { HealthcareError } from '@core/errors';
 import { ErrorCode } from '@core/errors/error-codes.enum';
 
@@ -27,6 +27,11 @@ import {
   getCacheConnectionTarget,
   type CacheConnectionTarget,
 } from '@infrastructure/cache/utils/cache-connection-target.util';
+import {
+  TRIM_EXPIRED_LIST_ENTRIES_SCRIPT,
+  buildListTrimArgs,
+  parseListTrimReply,
+} from '@infrastructure/cache/utils/list-trim.util';
 
 /** Deletes KEYS[1] only while it still holds ARGV[1]; returns 1 when it deleted it. */
 const RELEASE_LOCK_IF_VALUE_SCRIPT =
@@ -583,6 +588,52 @@ export abstract class BaseCacheClientService {
     } catch {
       return 'OK';
     }
+  }
+
+  /**
+   * See IAdvancedCacheProvider.trimExpiredListEntries. Unlike the plain list commands, a failure
+   * is thrown rather than swallowed: the caller (log retention) must be able to report that
+   * expired entries were not removed.
+   */
+  async trimExpiredListEntries(key: string, options: IListTrimOptions): Promise<IListTrimResult> {
+    const operation = `${this.PROVIDER_NAME}Service.trimExpiredListEntries`;
+    const args = buildListTrimArgs(options);
+    if (!args) {
+      throw new HealthcareError(
+        ErrorCode.CACHE_OPERATION_FAILED,
+        'Invalid list trim arguments',
+        undefined,
+        { key, ...options },
+        operation
+      );
+    }
+    if (!this.client || this.client.status !== 'ready') {
+      return { examined: 0, removed: 0, done: true };
+    }
+    let result: IListTrimResult | null;
+    try {
+      result = parseListTrimReply(
+        await this.client.eval(TRIM_EXPIRED_LIST_ENTRIES_SCRIPT, 1, key, ...args)
+      );
+    } catch (error) {
+      throw new HealthcareError(
+        ErrorCode.CACHE_OPERATION_FAILED,
+        `Failed to trim expired entries of list "${key}"`,
+        undefined,
+        { key, error: error instanceof Error ? error.message : String(error) },
+        operation
+      );
+    }
+    if (!result) {
+      throw new HealthcareError(
+        ErrorCode.CACHE_OPERATION_FAILED,
+        'Unexpected reply from the list trim script',
+        undefined,
+        { key },
+        operation
+      );
+    }
+    return result;
   }
 
   // ===== SET OPERATIONS =====

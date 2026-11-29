@@ -153,6 +153,27 @@ export interface PaginatedLogsResult {
 }
 
 /**
+ * Retention rules of one Logger UI ring-buffer retention pass (LoggingService ->
+ * log-ring-buffer.util.ts -> IAdvancedCacheProvider.trimExpiredListEntries).
+ */
+export interface ILogRetentionRules {
+  /** Every entry older than this ISO-8601 UTC time is removed (general retention). */
+  readonly cutoffIso: string;
+  /** Entries matching `markers` are removed once older than this (health-check retention). */
+  readonly markerCutoffIso: string;
+  /** Lower-case substrings that mark a health-check entry. */
+  readonly markers: readonly string[];
+}
+
+/** Request sizes of a ring-buffer pass (defaults: 500 entries per call, 10,000 in total). */
+export interface ILogRingBufferLimits {
+  /** Entries per cache round trip. */
+  readonly chunk?: number;
+  /** Ring buffer size cap, bounding the number of calls. */
+  readonly maxEntries?: number;
+}
+
+/**
  * Paginated Events Result
  * Response format for paginated event retrieval
  */

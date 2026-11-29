@@ -20,7 +20,7 @@ import {
 import { ConfigService } from '@config/config.service';
 
 // Interfaces - Centralized
-import type { IAdvancedCacheProvider } from '@core/types';
+import type { IAdvancedCacheProvider, IListTrimOptions, IListTrimResult } from '@core/types';
 
 // Services
 import { CacheRepository } from '@infrastructure/cache/repositories/cache.repository';
@@ -1543,6 +1543,20 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
       if (errorMessage.includes('not initialized') || errorMessage.includes('providerFactory')) {
         // Silently fail during bootstrap - cache will be available after onModuleInit
         return 'OK';
+      }
+      throw error;
+    }
+  }
+
+  /** See IAdvancedCacheProvider.trimExpiredListEntries (server-side age-based list trim). */
+  async trimExpiredListEntries(key: string, options: IListTrimOptions): Promise<IListTrimResult> {
+    try {
+      return await this.getProvider().trimExpiredListEntries(key, options);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      if (errorMessage.includes('not initialized') || errorMessage.includes('providerFactory')) {
+        // During bootstrap the provider is not ready yet; the next retention pass retries.
+        return { examined: 0, removed: 0, done: true };
       }
       throw error;
     }

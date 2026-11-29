@@ -15,6 +15,8 @@ import type {
   RateLimitResult,
   CacheRateLimitConfig,
   RateLimitOptions,
+  IListTrimOptions,
+  IListTrimResult,
 } from '@core/types';
 import { DragonflyService } from '@cache/dragonfly/dragonfly.service';
 import { DELETE_BATCH_SIZE } from '@infrastructure/cache/utils/pattern-delete.util';
@@ -620,6 +622,10 @@ export class DragonflyCacheProvider implements IAdvancedCacheProvider {
     } catch {
       return 'OK';
     }
+  }
+
+  async trimExpiredListEntries(key: string, options: IListTrimOptions): Promise<IListTrimResult> {
+    return this.dragonflyService.trimExpiredListEntries(key, options);
   }
 
   // Set operations
