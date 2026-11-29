@@ -65,6 +65,8 @@ export interface FakeCacheServer {
   readonly clock: FakeClock;
   /** Every command as it reached the server, after ioredis applied `keyPrefix`. */
   readonly wire: WireCommand[];
+  /** Number of pipelines executed (each one is a single round trip). */
+  readonly stats: { pipelines: number };
   /** Stored key names with the prefix removed (what application code calls "the key"). */
   logicalKeys(): string[];
   /** Writes a string entry the way the application would (a LOGICAL key, optional TTL). */
@@ -241,12 +243,44 @@ export function createFakeCacheServer(options: FakeServerOptions = {}): FakeCach
     ),
   };
 
+  const stats = { pipelines: 0 };
+  const commandHandlers: Record<string, (...args: never[]) => Promise<unknown>> = {
+    ...handlers,
+    ...(modern ? modernHandlers : {}),
+  };
+
+  /** ioredis-style pipeline: queued commands run in order on exec(), one [error, reply] each. */
+  function pipeline(): Record<string, unknown> {
+    const queued: Array<() => Promise<unknown>> = [];
+    const chain: Record<string, unknown> = {
+      exec: async (): Promise<Array<[Error | null, unknown]>> => {
+        stats.pipelines += 1;
+        const replies: Array<[Error | null, unknown]> = [];
+        for (const run of queued) {
+          try {
+            replies.push([null, await run()]);
+          } catch (error) {
+            replies.push([error instanceof Error ? error : new Error(String(error)), null]);
+          }
+        }
+        return replies;
+      },
+    };
+    for (const [name, handler] of Object.entries(commandHandlers)) {
+      chain[name] = (...args: never[]): Record<string, unknown> => {
+        queued.push(() => handler(...args));
+        return chain;
+      };
+    }
+    return chain;
+  }
+
   const client = {
     get status(): string {
       return state.status;
     },
-    ...handlers,
-    ...(modern ? modernHandlers : {}),
+    ...commandHandlers,
+    pipeline,
   } as unknown as Redis;
 
   return {
@@ -254,6 +288,7 @@ export function createFakeCacheServer(options: FakeServerOptions = {}): FakeCach
     store,
     clock,
     wire,
+    stats,
     logicalKeys: (): string[] =>
       liveKeys().map(key => (key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key)),
     seed: (logicalKey, value = '1', ttl): void => {

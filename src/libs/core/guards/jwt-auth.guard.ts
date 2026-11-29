@@ -1202,10 +1202,24 @@ export class JwtAuthGuard implements CanActivate {
     }
   }
 
+  /**
+   * Clears the failed-attempt counter and lockout of `identifier` after a successful
+   * authentication. Runs on every authenticated request, and almost always there is nothing to
+   * clear, so the keys are checked first (both EXISTS share one pipelined round trip): each
+   * `del()` also broadcasts an L1 invalidation to every other process, which used to cost two DELs
+   * and two broadcasts per request. A key that exists is deleted exactly as before.
+   */
   private async resetFailedAttempts(identifier: string): Promise<void> {
     const attemptsKey = `auth:attempts:${identifier}`;
     const lockoutKey = `auth:lockout:${identifier}`;
-    await Promise.all([this.cacheService.del(attemptsKey), this.cacheService.del(lockoutKey)]);
+    const [hasAttempts, hasLockout] = await Promise.all([
+      this.cacheService.exists(attemptsKey),
+      this.cacheService.exists(lockoutKey),
+    ]);
+    const presentKeys = [hasAttempts ? attemptsKey : null, hasLockout ? lockoutKey : null].filter(
+      (key): key is string => key !== null
+    );
+    await Promise.all(presentKeys.map(key => this.cacheService.del(key)));
   }
 
   private extractTokenFromHeader(request: FastifyRequestWithUser): string | undefined {

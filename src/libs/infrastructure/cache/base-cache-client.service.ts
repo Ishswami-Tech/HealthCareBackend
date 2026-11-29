@@ -945,10 +945,64 @@ export abstract class BaseCacheClientService {
       await this.client.expire(key, seconds, 'NX');
       return await this.client.expire(key, seconds, 'GT');
     } catch {
-      const current = await this.client.ttl(key);
-      if (current === -2) return 0;
-      return current === -1 || current < seconds ? await this.client.expire(key, seconds) : 0;
+      return this.extendExpiryByReading(key, seconds);
     }
+  }
+
+  /** extendExpiry for a server that rejects `EXPIRE ... NX|GT`: read the TTL, then raise it. */
+  private async extendExpiryByReading(key: string, seconds: number): Promise<number> {
+    const current = await this.client.ttl(key);
+    if (current === -2) return 0;
+    return current === -1 || current < seconds ? await this.client.expire(key, seconds) : 0;
+  }
+
+  /**
+   * Adds `member` to every tag index set and raises each set's TTL to at least `seconds` (never
+   * shortens it), in ONE pipelined round trip: per set SADD, `EXPIRE NX`, `EXPIRE GT`, in that
+   * order. These are the same commands, in the same order, that sAdd + extendExpiry send; doing it
+   * per tag cost three round trips per cache write. A set whose EXPIRE options the server rejects
+   * gets the read-then-extend fallback. Returns the tag keys whose SADD failed (their entries
+   * cannot be invalidated by tag); a client that is not connected writes nothing, like sAdd.
+   */
+  async addToTagIndexes(
+    tagKeys: readonly string[],
+    member: string,
+    seconds: number
+  ): Promise<string[]> {
+    if (tagKeys.length === 0 || !this.client || this.client.status !== 'ready') {
+      return [];
+    }
+    const pipeline = this.client.pipeline();
+    for (const tagKey of tagKeys) {
+      pipeline.sadd(tagKey, member);
+      pipeline.expire(tagKey, seconds, 'NX');
+      pipeline.expire(tagKey, seconds, 'GT');
+    }
+    let replies: Array<[Error | null, unknown]> | null;
+    try {
+      replies = await pipeline.exec();
+    } catch {
+      return [...tagKeys];
+    }
+    const failed: string[] = [];
+    const needsFallback: string[] = [];
+    tagKeys.forEach((tagKey, index) => {
+      const [saddReply, nxReply, gtReply] = [0, 1, 2].map(offset => replies?.[index * 3 + offset]);
+      if (!saddReply || saddReply[0]) {
+        failed.push(tagKey);
+      } else if (!nxReply || nxReply[0] || !gtReply || gtReply[0]) {
+        needsFallback.push(tagKey);
+      }
+    });
+    await Promise.all(
+      needsFallback.map(tagKey =>
+        this.extendExpiryByReading(tagKey, seconds).catch(() => {
+          failed.push(tagKey);
+          return 0;
+        })
+      )
+    );
+    return failed;
   }
 
   private logPatternDeleteIssue(

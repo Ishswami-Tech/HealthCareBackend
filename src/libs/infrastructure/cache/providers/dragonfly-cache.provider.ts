@@ -168,6 +168,14 @@ export class DragonflyCacheProvider implements IAdvancedCacheProvider {
     return this.dragonflyService.extendExpiry(key, seconds);
   }
 
+  async addToTagIndexes(
+    tagKeys: readonly string[],
+    member: string,
+    seconds: number
+  ): Promise<string[]> {
+    return this.dragonflyService.addToTagIndexes(tagKeys, member, seconds);
+  }
+
   async getMultiple<T>(keys: readonly string[]): Promise<Map<string, T | null>> {
     if (keys.length === 0) {
       return new Map<string, T | null>();
