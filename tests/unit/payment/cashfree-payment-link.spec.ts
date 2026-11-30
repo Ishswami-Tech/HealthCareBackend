@@ -236,4 +236,28 @@ describe('CashfreePaymentAdapter payment links', () => {
     ).rejects.toThrow();
     expect(post).toHaveBeenCalledTimes(1);
   });
+
+  it('sees a payment the bank is still processing on the original order', async () => {
+    const pending = jest.fn().mockResolvedValue({
+      data: [
+        { payment_status: 'FAILED', payment_group: 'upi' },
+        { payment_status: 'PENDING', payment_group: 'upi' },
+      ],
+    });
+    await expect(adapterWith({ get: pending }).hasPendingOrderPayment('order_1')).resolves.toBe(
+      true
+    );
+    expect(pending.mock.calls[0]?.[0]).toBe(
+      'https://sandbox.cashfree.com/pg/orders/order_1/payments'
+    );
+
+    const settled = jest.fn().mockResolvedValue({
+      data: [{ payment_status: 'USER_DROPPED' }, { payment_status: 'FAILED' }],
+    });
+    await expect(adapterWith({ get: settled }).hasPendingOrderPayment('order_1')).resolves.toBe(
+      false
+    );
+    const none = jest.fn().mockResolvedValue({ data: [] });
+    await expect(adapterWith({ get: none }).hasPendingOrderPayment('order_1')).resolves.toBe(false);
+  });
 });

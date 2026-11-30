@@ -6266,6 +6266,14 @@ export class BillingService {
       throw new ConflictException('The payment could not be prepared. Please try again.');
     }
 
+    // A payment the bank is still processing (e.g. UPI awaiting approval) may still succeed:
+    // offering a second way to pay now could charge the patient twice.
+    if (await this.paymentService.cashfreeOrderHasPendingPayment(clinicId, orderId)) {
+      throw new ConflictException(
+        'Your bank is still processing your earlier payment. Please wait a few minutes and check again before paying another way.'
+      );
+    }
+
     const metadata = this.asRecord(attempt.metadata) || {};
     const expiresAt = new Date(this.asSafeString(metadata[PAYMENT_EXPIRES_AT_KEY]));
     if (

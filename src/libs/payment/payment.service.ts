@@ -512,6 +512,35 @@ export class PaymentService {
   }
 
   /**
+   * Whether the clinic's Cashfree order has a payment the bank is still processing. False when it
+   * cannot be checked (logged): the caller's other safeguards still apply.
+   */
+  async cashfreeOrderHasPendingPayment(clinicId: string, orderId: string): Promise<boolean> {
+    if (this.isDemoPaymentMode()) {
+      return false;
+    }
+    try {
+      const adapter = await this.getProviderAdapter(clinicId, PaymentProvider.CASHFREE);
+      const checker = adapter as Partial<Pick<CashfreePaymentAdapter, 'hasPendingOrderPayment'>>;
+      if (typeof checker.hasPendingOrderPayment !== 'function') {
+        return false;
+      }
+      return await checker.hasPendingOrderPayment.call(adapter, orderId);
+    } catch (error) {
+      await this.loggingService.log(
+        LogType.PAYMENT,
+        LogLevel.WARN,
+        `Could not check the order for a pending payment: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        'PaymentService',
+        { clinicId, orderId }
+      );
+      return false;
+    }
+  }
+
+  /**
    * Cancels an earlier Cashfree payment link of the clinic so only the newest one can be paid.
    * Best effort: resolves false when it could not be cancelled (already paid / expired / error).
    */

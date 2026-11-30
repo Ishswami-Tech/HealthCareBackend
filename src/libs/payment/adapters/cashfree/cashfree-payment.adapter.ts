@@ -956,6 +956,24 @@ export class CashfreePaymentAdapter extends BasePaymentAdapter {
   }
 
   /**
+   * Whether an order has a payment the bank has not decided yet (payment_status PENDING, e.g. a
+   * UPI payment still being approved). Used before offering the patient another way to pay.
+   */
+  async hasPendingOrderPayment(orderId: string): Promise<boolean> {
+    if (!this.httpService) {
+      throw new Error('Cashfree adapter not initialized');
+    }
+    const response = await this.httpService.get<CashfreeOrderPayment[]>(
+      `${this.baseUrl}/orders/${orderId}/payments`,
+      { headers: this.getHeaders(), timeout: 10000, retries: 1 }
+    );
+    const payments = Array.isArray(response.data) ? response.data : [];
+    return payments.some(
+      payment => String(payment.payment_status || '').toUpperCase() === 'PENDING'
+    );
+  }
+
+  /**
    * Cancels a payment link (POST /links/{link_id}/cancel) so it can no longer be paid. Cashfree
    * refuses to cancel a link that is already paid or expired; that is reported as false.
    */
