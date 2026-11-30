@@ -1310,6 +1310,9 @@ export class AppointmentNotificationService {
       prescription: `Prescription Ready`,
     };
 
+    if (type === 'created' && isAwaitingPayment(templateData)) {
+      return 'Complete payment to confirm';
+    }
     return titles[type as keyof typeof titles] || 'Appointment Notification';
   }
 
@@ -1317,7 +1320,9 @@ export class AppointmentNotificationService {
    * Get push notification body
    */
   private getPushBody(type: string, templateData: unknown): string {
-    void templateData;
+    if (type === 'created' && isAwaitingPayment(templateData)) {
+      return 'Your appointment is scheduled. Please complete the payment to confirm your appointment.';
+    }
     const bodies = {
       reminder: 'You have an upcoming appointment. Open the app for details.',
       confirmation: 'Your appointment has been confirmed. Open the app for details.',
@@ -1503,4 +1508,13 @@ export class AppointmentNotificationService {
 
     return lines.join('\n');
   }
+}
+
+/** A booking that is scheduled but not confirmed until it is paid (templateData.awaitingPayment). */
+function isAwaitingPayment(templateData: unknown): boolean {
+  return (
+    typeof templateData === 'object' &&
+    templateData !== null &&
+    (templateData as Record<string, unknown>)['awaitingPayment'] === true
+  );
 }

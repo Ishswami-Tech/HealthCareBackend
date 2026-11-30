@@ -2223,6 +2223,19 @@ export class NotificationEventListener implements OnModuleInit {
       nestedPayload['scheduledTime'] ||
       appointment['time'];
 
+    // A video booking starts PENDING with a payment deadline: it is scheduled, not confirmed,
+    // until it is paid (the payment then sends "Appointment confirmed").
+    const statusValue = asString(appointment['status']) || asString(eventPayload['status']) || '';
+    const paymentDeadline =
+      appointment['paymentExpiresAt'] ??
+      nestedPayload['paymentExpiresAt'] ??
+      eventPayload['paymentExpiresAt'];
+    const awaitingPayment =
+      statusValue.toUpperCase() === 'PENDING' &&
+      paymentDeadline !== undefined &&
+      paymentDeadline !== null &&
+      paymentDeadline !== '';
+
     return {
       appointmentId,
       patientId,
@@ -2280,6 +2293,7 @@ export class NotificationEventListener implements OnModuleInit {
           'Healthcare Clinic',
         appointmentType,
         ...(serviceLabel ? { serviceLabel } : {}),
+        ...(awaitingPayment ? { awaitingPayment: true } : {}),
       },
     };
   }

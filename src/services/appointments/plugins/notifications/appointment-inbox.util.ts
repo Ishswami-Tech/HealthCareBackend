@@ -25,6 +25,8 @@ export interface AppointmentInboxFacts {
   readonly appointmentDate?: string | null;
   readonly appointmentTime?: string | null;
   readonly clinicName?: string | null;
+  /** Booked but not confirmed until paid (a video visit with a payment deadline). */
+  readonly awaitingPayment?: boolean | null;
 }
 
 export interface AppointmentInboxEntry {
@@ -69,10 +71,15 @@ export function buildAppointmentInboxEntry(
   const at = clinic ? ` at ${clinic}` : '';
   switch (type) {
     case 'created':
-      return {
-        title: 'Appointment booked',
-        message: `Your appointment with ${doctor}${when}${at} is booked.`,
-      };
+      return facts.awaitingPayment
+        ? {
+            title: 'Complete payment to confirm',
+            message: `Your appointment with ${doctor}${when}${at} is scheduled. Please complete the payment to confirm it.`,
+          }
+        : {
+            title: 'Appointment booked',
+            message: `Your appointment with ${doctor}${when}${at} is booked.`,
+          };
     case 'confirmation':
       return {
         title: 'Appointment confirmed',
