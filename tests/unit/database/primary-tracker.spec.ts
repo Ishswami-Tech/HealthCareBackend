@@ -26,7 +26,10 @@ import {
   startPrimaryTracking,
   stopPrimaryTracking,
 } from '@infrastructure/database/prisma/primary-tracker';
-import { resolvePrimaryAtBoot } from '@infrastructure/database/prisma/resolve-primary-at-boot';
+import {
+  BOOT_RESOLVE_ATTEMPTS,
+  resolvePrimaryAtBoot,
+} from '@infrastructure/database/prisma/resolve-primary-at-boot';
 
 const MONITOR = 'postgres://autoctl_node@10.201.0.1:6260/pg_auto_failover';
 const URL_AT_OLD = 'postgresql://app:secret@10.201.0.1:6263/userdb?application_name=api';
@@ -254,5 +257,31 @@ describe('resolvePrimaryAtBoot seeds the tracker', () => {
 
     expect(getCurrentPrimary()).toEqual({ host: '10.201.0.5', port: 6261 });
     expect(process.env['DATABASE_URL']).toContain('@10.201.0.5:6261/');
+  });
+
+  it('retries a failed monitor lookup once before falling back to the configured URL', async () => {
+    process.env['MONITOR_URI'] = MONITOR;
+    process.env['DATABASE_URL'] = URL_AT_OLD;
+    queryMonitorMock
+      .mockRejectedValueOnce(new Error('timeout expired'))
+      .mockResolvedValueOnce([{ nodehost: '10.201.0.5', nodeport: 6261 }]);
+
+    await resolvePrimaryAtBoot();
+
+    expect(queryMonitorMock).toHaveBeenCalledTimes(2);
+    expect(process.env['DATABASE_URL']).toContain('@10.201.0.5:6261/');
+  });
+
+  it(`keeps the configured URL after ${BOOT_RESOLVE_ATTEMPTS} failed attempts`, async () => {
+    process.env['MONITOR_URI'] = MONITOR;
+    process.env['DATABASE_URL'] = URL_AT_OLD;
+    queryMonitorMock.mockRejectedValue(new Error('timeout expired'));
+    const warn = jest.fn();
+
+    await resolvePrimaryAtBoot({ warn });
+
+    expect(queryMonitorMock).toHaveBeenCalledTimes(BOOT_RESOLVE_ATTEMPTS);
+    expect(process.env['DATABASE_URL']).toBe(URL_AT_OLD);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('timeout expired'));
   });
 });
