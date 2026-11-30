@@ -163,8 +163,74 @@ export class ClinicGuard implements CanActivate {
       return await this.validatePublicEndpoint(request, headerClinicId);
     }
 
-    // STRATEGY 2: Protected endpoints - validate header matches JWT
+    // STRATEGY 2: SUPER_ADMIN naming a clinic explicitly (header / query / route param) may act
+    // on any existing, active clinic - it is not bound to the clinic in its own JWT.
+    const requestedClinicId = this.extractRequestedClinicId(request);
+    if (user.role === 'SUPER_ADMIN' && requestedClinicId) {
+      return await this.validateSuperAdminClinic(request, user, requestedClinicId);
+    }
+
+    // STRATEGY 3: Protected endpoints - validate header matches JWT
     return await this.validateProtectedEndpoint(request, user, headerClinicId);
+  }
+
+  /**
+   * SUPER_ADMIN targeting a specific clinic: the clinic must exist and be active; the JWT clinic
+   * match and the per-user clinic association check do not apply to a platform-wide role.
+   */
+  private async validateSuperAdminClinic(
+    request: ClinicRequest,
+    user: { id?: string; sub?: string; role?: string },
+    requestedClinicId: string
+  ): Promise<boolean> {
+    let clinicUUID: string;
+    try {
+      const { resolveClinicUUID } = await import('@utils/clinic.utils');
+      clinicUUID = await resolveClinicUUID(this.databaseService, requestedClinicId);
+    } catch (error) {
+      void this.loggingService.log(
+        LogType.SECURITY,
+        LogLevel.WARN,
+        `SUPER_ADMIN requested an invalid or inactive clinic: ${requestedClinicId}`,
+        'ClinicGuard',
+        {
+          clinicId: requestedClinicId,
+          userId: user.id || user.sub,
+          path: request.url,
+          error: error instanceof Error ? error.message : String(error),
+        }
+      );
+      throw new ForbiddenException(`Invalid or inactive clinic: ${requestedClinicId}`);
+    }
+
+    const contextResult = await this.clinicIsolationService.getClinicContext(clinicUUID);
+    const locationId = this.extractLocationId(request);
+    const mutableRequest = request as unknown as {
+      clinicId?: string;
+      locationId?: string;
+      clinicContext?: Record<string, unknown>;
+      user?: Record<string, unknown>;
+      headers: Record<string, string | string[] | undefined>;
+    };
+
+    mutableRequest.clinicId = clinicUUID;
+    mutableRequest.headers['x-clinic-id'] = clinicUUID;
+    mutableRequest.user = { ...user, clinicId: clinicUUID, primaryClinicId: clinicUUID };
+    if (locationId) {
+      mutableRequest.locationId = locationId;
+    }
+    mutableRequest.clinicContext = (contextResult.success && contextResult.data
+      ? contextResult.data
+      : { clinicId: clinicUUID }) as unknown as Record<string, unknown>;
+
+    void this.loggingService.log(
+      LogType.AUTH,
+      LogLevel.INFO,
+      `SUPER_ADMIN clinic context set: ${requestedClinicId}`,
+      'ClinicGuard',
+      { clinicId: requestedClinicId, clinicUUID, userId: user.id || user.sub, path: request.url }
+    );
+    return true;
   }
 
   /**
@@ -409,6 +475,22 @@ export class ClinicGuard implements CanActivate {
     }
 
     return null;
+  }
+
+  /**
+   * The clinic the request explicitly names (header, query or route param) - unlike
+   * extractClinicId, never the caller's own JWT clinic.
+   */
+  private extractRequestedClinicId(request: ClinicRequest): string | null {
+    return (
+      request.headers['x-clinic-id'] ||
+      request.headers['clinic-id'] ||
+      request.query?.clinicId ||
+      request.query?.clinic_id ||
+      request.params?.clinicId ||
+      request.params?.clinic_id ||
+      null
+    );
   }
 
   /**
