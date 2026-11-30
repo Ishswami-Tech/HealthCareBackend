@@ -1,8 +1,11 @@
 generator client {
-  provider      = "prisma-client-js"
-  output        = "./generated"
-  moduleFormat  = "cjs"
-  binaryTargets = ["native", "linux-musl"]
+  provider        = "prisma-client-js"
+  output          = "./generated"
+  moduleFormat    = "cjs"
+  binaryTargets   = ["native", "linux-musl"]
+  // Lets a read load its relations with one SQL query (relationLoadStrategy: 'join'). The
+  // default stays 'query' (relation-load-strategy.extension.ts); only explicit opt-ins join.
+  previewFeatures = ["relationJoins"]
 }
 
 datasource db {

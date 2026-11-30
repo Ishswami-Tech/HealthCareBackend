@@ -8,6 +8,14 @@ import type { UserWithRelations } from '@core/types/user.types';
 import type { UserCreateInput, UserUpdateInput, UserWhereInput } from '@core/types/input.types';
 
 /**
+ * Single-user reads load the user and all its role relations with ONE SQL query (the
+ * `relationJoins` preview feature, see relation-load-strategy.extension.ts) instead of one query
+ * per related table: 13 queries and up to 13 pool connections per lookup before. The result has
+ * the same shape. Lists and writes keep the default (`query`) strategy.
+ */
+const SINGLE_USER_RELATION_LOAD_STRATEGY = 'join';
+
+/**
  * User methods implementation
  * All methods use executeRead/Write for full optimization layers
  */
@@ -36,6 +44,7 @@ export class UserMethods extends DatabaseMethodsBase {
         return await prisma.user.findUnique({
           where: { id },
           include: this.userInclude,
+          relationLoadStrategy: SINGLE_USER_RELATION_LOAD_STRATEGY,
         });
       },
       this.queryOptionsBuilder
@@ -62,6 +71,7 @@ export class UserMethods extends DatabaseMethodsBase {
         return await prisma.user.findUnique({
           where: { id },
           include: this.userInclude,
+          relationLoadStrategy: SINGLE_USER_RELATION_LOAD_STRATEGY,
         });
       },
       this.queryOptionsBuilder
@@ -120,6 +130,7 @@ export class UserMethods extends DatabaseMethodsBase {
         return await prisma.user.findUnique({
           where: { email },
           include,
+          relationLoadStrategy: SINGLE_USER_RELATION_LOAD_STRATEGY,
         });
       },
       this.queryOptionsBuilder
@@ -164,6 +175,7 @@ export class UserMethods extends DatabaseMethodsBase {
         return await prisma.user.findFirst({
           where: { phone },
           include,
+          relationLoadStrategy: SINGLE_USER_RELATION_LOAD_STRATEGY,
         });
       },
       this.queryOptionsBuilder
@@ -201,6 +213,7 @@ export class UserMethods extends DatabaseMethodsBase {
         // Prisma includes all fields by default when using include, including password
         const user = await prisma.user.findUnique({
           where: { email },
+          relationLoadStrategy: SINGLE_USER_RELATION_LOAD_STRATEGY,
           include: {
             doctor: true,
             patient: true,
