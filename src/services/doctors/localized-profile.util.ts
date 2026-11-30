@@ -8,6 +8,8 @@ export const LOCALIZED_PROFILE_LIMITS = {
   highlightsMax: 20,
   highlightTextMax: 200,
   highlightIconMax: 8,
+  servicesMax: 20,
+  serviceTextMax: 60,
 } as const;
 
 export interface LocalizedProfileHighlight {
@@ -19,11 +21,13 @@ export interface LocalizedProfileEntry {
   name?: string;
   headline?: string;
   highlights?: LocalizedProfileHighlight[];
+  /** What the doctor treats or offers, shown as tags (display only; not billing services). */
+  services?: string[];
 }
 
 export type LocalizedProfile = Partial<Record<ProfileLocale, LocalizedProfileEntry>>;
 
-const ENTRY_KEYS = new Set(['name', 'headline', 'highlights']);
+const ENTRY_KEYS = new Set(['name', 'headline', 'highlights', 'services']);
 const HIGHLIGHT_KEYS = new Set(['icon', 'text']);
 
 /** Replaces C0 / DEL / C1 control characters with a space (ZWJ and variation selectors survive). */
@@ -111,6 +115,28 @@ function normalizeEntry(raw: unknown, locale: string): LocalizedProfileEntry | n
       .map((item, i) => normalizeHighlight(item, `${locale}.highlights[${i}]`))
       .filter((h): h is LocalizedProfileHighlight => h !== null);
     if (highlights.length > 0) entry.highlights = highlights;
+  }
+
+  const rawServices = raw['services'];
+  if (rawServices !== undefined && rawServices !== null) {
+    if (!Array.isArray(rawServices)) fail(`${locale}.services must be an array`);
+    if (rawServices.length > LOCALIZED_PROFILE_LIMITS.servicesMax) {
+      fail(`${locale}.services must have at most ${LOCALIZED_PROFILE_LIMITS.servicesMax} items`);
+    }
+    const seen = new Set<string>();
+    const services: string[] = [];
+    (rawServices as unknown[]).forEach((item, i) => {
+      const label = cleanString(
+        item,
+        `${locale}.services[${i}]`,
+        LOCALIZED_PROFILE_LIMITS.serviceTextMax
+      );
+      const key = label.toLowerCase();
+      if (!label || seen.has(key)) return;
+      seen.add(key);
+      services.push(label);
+    });
+    if (services.length > 0) entry.services = services;
   }
 
   return Object.keys(entry).length > 0 ? entry : null;

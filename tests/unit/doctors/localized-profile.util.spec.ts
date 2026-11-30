@@ -74,6 +74,31 @@ describe('normalizeLocalizedProfile', () => {
   });
 });
 
+describe('normalizeLocalizedProfile services', () => {
+  it('keeps trimmed, de-duplicated service labels and drops empty ones', () => {
+    expect(
+      normalizeLocalizedProfile({
+        en: { services: ['  Infertility ', 'Autism', 'autism', ''] },
+      })
+    ).toEqual({ en: { services: ['Infertility', 'Autism'] } });
+  });
+
+  it('rejects a non-array, non-string items, too many and over-long labels', () => {
+    expect(() => normalizeLocalizedProfile({ en: { services: 'Autism' } })).toThrow(
+      LocalizedProfileValidationError
+    );
+    expect(() => normalizeLocalizedProfile({ en: { services: [42] } })).toThrow(
+      LocalizedProfileValidationError
+    );
+    expect(() =>
+      normalizeLocalizedProfile({ en: { services: Array.from({ length: 21 }, (_, i) => `S${i}`) } })
+    ).toThrow(LocalizedProfileValidationError);
+    expect(() => normalizeLocalizedProfile({ en: { services: ['x'.repeat(61)] } })).toThrow(
+      LocalizedProfileValidationError
+    );
+  });
+});
+
 describe('pickLocalizedProfile', () => {
   const profile = { en: { name: 'EN' }, mr: { name: 'MR' } };
 

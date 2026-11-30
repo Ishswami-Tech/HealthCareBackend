@@ -127,12 +127,13 @@ export class DoctorProfileFieldsDto {
     additionalProperties: true,
     nullable: true,
     description:
-      'Public profile text per language, keyed by locale (en, hi, mr): { name?, headline?, highlights?: [{ icon?, text }] }. Send null or {} to clear.',
+      'Public profile text per language, keyed by locale (en, hi, mr): { name?, headline?, highlights?: [{ icon?, text }], services?: string[] }. Send null or {} to clear.',
     example: {
       en: {
         name: 'Dr. A',
         headline: 'Ayurvedacharya',
         highlights: [{ icon: '🏅', text: 'Gold medalist' }],
+        services: ['Infertility', 'Autism'],
       },
     },
   })
