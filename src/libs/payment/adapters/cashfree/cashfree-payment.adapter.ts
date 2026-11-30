@@ -35,6 +35,7 @@ import {
   MIN_RESUMABLE_ORDER_SECONDS,
   toIstIsoString,
 } from '@config/payment-window.config';
+import { isPaymentLinkId } from '@payment/payment-link-id.util';
 
 // Cashfree PG API types (v2025-01-01)
 interface CashfreeOrderRequest {
@@ -120,6 +121,74 @@ function rememberPaidPaymentGroup(orderId: string, group: string): void {
 interface CashfreeOrderPayment {
   payment_status?: string; // SUCCESS, FAILED, PENDING, ...
   payment_group?: string; // upi, credit_card, debit_card, net_banking, wallet, ...
+}
+
+/** POST /links (Payment Links API). Amounts are in currency units. */
+interface CashfreeLinkRequest {
+  link_id: string;
+  link_amount: number;
+  link_currency: string;
+  link_purpose: string;
+  customer_details: {
+    customer_phone: string;
+    customer_email?: string;
+    customer_name?: string;
+  };
+  link_partial_payments: boolean;
+  link_expiry_time: string;
+  link_notify: { send_sms: boolean; send_email: boolean; send_whatsapp: boolean };
+  link_auto_reminders: boolean;
+  link_meta?: { notify_url?: string; return_url?: string };
+  link_notes?: Record<string, string>;
+}
+
+/** A payment link (create / GET /links/{link_id}); only the fields read here. */
+interface CashfreeLinkResponse {
+  cf_link_id?: number | string;
+  link_id: string;
+  link_status?: string; // ACTIVE, PAID, PARTIALLY_PAID, EXPIRED, CANCELLED
+  link_amount?: number | string;
+  link_amount_paid?: number | string;
+  link_currency?: string;
+  link_url?: string;
+  link_expiry_time?: string;
+  link_created_at?: string;
+  link_notes?: Record<string, string> | null;
+}
+
+/** One entry of GET /links/{link_id}/orders (only the fields read here). */
+interface CashfreeLinkOrder {
+  order_id?: string;
+  order_status?: string; // ACTIVE, PAID, EXPIRED
+}
+
+export interface CashfreePaymentLinkOptions {
+  linkId: string;
+  /** Smallest currency unit (paise), like PaymentIntentOptions.amount. */
+  amount: number;
+  currency: string;
+  purpose: string;
+  customerPhone: string;
+  customerName?: string;
+  customerEmail?: string;
+  expiresAt: Date;
+  /**
+   * Cashfree sends the payment request itself, on the merchant's behalf: SMS and WhatsApp (a card
+   * with the verified business name and a Pay Now button) to customerPhone, email to
+   * customerEmail.
+   */
+  notify: { sms: boolean; email: boolean; whatsapp: boolean };
+  notifyUrl?: string;
+  notes?: Record<string, string>;
+}
+
+export interface CashfreePaymentLink {
+  linkId: string;
+  linkUrl: string;
+  status: string;
+  expiresAt: string;
+  /** Whether Cashfree accepted WhatsApp delivery for this link. */
+  whatsapp: boolean;
 }
 
 interface CashfreeRefundRequest {
@@ -713,6 +782,9 @@ export class CashfreePaymentAdapter extends BasePaymentAdapter {
       if (!orderId) {
         throw new Error('Order ID or Payment ID is required');
       }
+      if (isPaymentLinkId(orderId)) {
+        return await this.verifyPaymentLink(orderId);
+      }
 
       const response = await this.executeWithRetry(async () => {
         if (!this.httpService) throw new Error('HTTP service not initialized');
@@ -778,6 +850,204 @@ export class CashfreePaymentAdapter extends BasePaymentAdapter {
       );
       throw error;
     }
+  }
+
+  /**
+   * Creates a Cashfree payment link (POST /links). Cashfree hosts the payment page on its own
+   * domain and sends the request to the customer itself (notify), so it works where the app SDK is
+   * not (yet) allowed. The link id is the merchant reference the payment is verified with.
+   */
+  async createPaymentLink(options: CashfreePaymentLinkOptions): Promise<CashfreePaymentLink> {
+    if (!this.httpService) {
+      throw new Error('Cashfree adapter not initialized');
+    }
+    if (!isPaymentLinkId(options.linkId)) {
+      throw new Error('Invalid payment link id');
+    }
+    if (!(options.amount > 0)) {
+      throw new Error('A payment link needs an amount');
+    }
+    const phoneDigits = options.customerPhone.replace(/\D/g, '');
+    if (phoneDigits.length < 10) {
+      throw new Error('A payment link needs the customer phone');
+    }
+
+    const body: CashfreeLinkRequest = {
+      link_id: options.linkId,
+      link_amount: options.amount / 100,
+      link_currency: options.currency.toUpperCase(),
+      link_purpose: options.purpose.slice(0, 500),
+      customer_details: {
+        // Cashfree's SMS goes to a 10-digit Indian mobile number.
+        customer_phone: phoneDigits.slice(-10),
+        ...(options.customerEmail && { customer_email: options.customerEmail }),
+        ...(options.customerName && { customer_name: options.customerName }),
+      },
+      link_partial_payments: false,
+      link_expiry_time: toIstIsoString(options.expiresAt),
+      link_notify: {
+        send_sms: options.notify.sms,
+        send_email: options.notify.email && Boolean(options.customerEmail),
+        send_whatsapp: options.notify.whatsapp,
+      },
+      link_auto_reminders: false,
+      ...(options.notifyUrl ? { link_meta: { notify_url: options.notifyUrl } } : {}),
+      ...(options.notes && Object.keys(options.notes).length > 0
+        ? { link_notes: options.notes }
+        : {}),
+    };
+
+    const send = async (
+      request: CashfreeLinkRequest,
+      idempotencyKey: string
+    ): Promise<CashfreeLinkResponse | undefined> => {
+      if (!this.httpService) throw new Error('HTTP service not initialized');
+      const response = await this.httpService.post<CashfreeLinkResponse>(
+        `${this.baseUrl}/links`,
+        request,
+        // One link per id: a retried create returns the same link, never a second message.
+        { headers: { ...this.getHeaders(), 'x-idempotency-key': idempotencyKey } }
+      );
+      return response.data;
+    };
+
+    let whatsapp = body.link_notify.send_whatsapp;
+    let data: CashfreeLinkResponse | undefined;
+    try {
+      data = await send(body, options.linkId);
+    } catch (error) {
+      // WhatsApp delivery is a Cashfree account feature: when the account refuses it, the link
+      // still goes out by SMS (and email) instead of not at all. A refused create made no link,
+      // so the same link id is reused (under its own idempotency key: the body differs).
+      const status = this.getHttpStatus(error);
+      if (!whatsapp || status === undefined || status < 400 || status >= 500 || status === 409) {
+        throw error;
+      }
+      await this.logger.log(
+        LogType.PAYMENT,
+        LogLevel.WARN,
+        'Cashfree refused the payment link with WhatsApp delivery; sending it without WhatsApp',
+        'CashfreePaymentAdapter',
+        { linkId: options.linkId, status, error: extractErrorMessage(error) }
+      );
+      whatsapp = false;
+      data = await send(
+        { ...body, link_notify: { ...body.link_notify, send_whatsapp: false } },
+        `${options.linkId}_nowa`
+      );
+    }
+    if (!data?.link_url || !data.link_id) {
+      throw new Error('Invalid response from Cashfree create payment link');
+    }
+    await this.logger.log(
+      LogType.PAYMENT,
+      LogLevel.INFO,
+      'Cashfree payment link created',
+      'CashfreePaymentAdapter',
+      { linkId: data.link_id, linkStatus: data.link_status, amount: options.amount, whatsapp }
+    );
+    return {
+      linkId: data.link_id,
+      linkUrl: data.link_url,
+      status: String(data.link_status || 'ACTIVE'),
+      expiresAt: String(data.link_expiry_time || body.link_expiry_time),
+      whatsapp,
+    };
+  }
+
+  /**
+   * Cancels a payment link (POST /links/{link_id}/cancel) so it can no longer be paid. Cashfree
+   * refuses to cancel a link that is already paid or expired; that is reported as false.
+   */
+  async cancelPaymentLink(linkId: string): Promise<boolean> {
+    if (!this.httpService) {
+      throw new Error('Cashfree adapter not initialized');
+    }
+    if (!isPaymentLinkId(linkId)) {
+      throw new Error('Invalid payment link id');
+    }
+    try {
+      const response = await this.httpService.post<CashfreeLinkResponse>(
+        `${this.baseUrl}/links/${linkId}/cancel`,
+        {},
+        { headers: this.getHeaders() }
+      );
+      return String(response.data?.link_status || '').toUpperCase() === 'CANCELLED';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Status of a payment link (GET /links/{link_id}). `metadata.order_id` is the link id (the
+   * reference the payment record holds); the transaction id is the order Cashfree created for the
+   * paid link, which is also the order a refund goes to.
+   */
+  private async verifyPaymentLink(linkId: string): Promise<PaymentStatusResult> {
+    const response = await this.executeWithRetry(async () => {
+      if (!this.httpService) throw new Error('HTTP service not initialized');
+      return await this.httpService.get<CashfreeLinkResponse>(`${this.baseUrl}/links/${linkId}`, {
+        headers: this.getHeaders(),
+      });
+    });
+    const data = response.data;
+    if (!data?.link_id) {
+      throw new Error('Failed to fetch payment link status from Cashfree');
+    }
+
+    const linkStatus = String(data.link_status || '').toUpperCase();
+    let status: PaymentStatusResult['status'];
+    if (linkStatus === 'PAID') {
+      status = 'completed';
+    } else if (linkStatus === 'EXPIRED' || linkStatus === 'CANCELLED') {
+      status = 'cancelled';
+    } else {
+      // ACTIVE, or PARTIALLY_PAID (partial payments are disabled on our links).
+      status = 'pending';
+    }
+
+    // The order Cashfree created for the paid link is the payment's refundable reference: a paid
+    // link is never reported without it (the check fails and is retried instead).
+    let paidOrderId: string | undefined;
+    if (status === 'completed') {
+      const orders = await this.executeWithRetry(async () => {
+        if (!this.httpService) throw new Error('HTTP service not initialized');
+        return await this.httpService.get<CashfreeLinkOrder[]>(
+          `${this.baseUrl}/links/${linkId}/orders`,
+          { headers: this.getHeaders() }
+        );
+      });
+      const list = Array.isArray(orders.data) ? orders.data : [];
+      paidOrderId = list.find(
+        order => String(order.order_status || '').toUpperCase() === 'PAID'
+      )?.order_id;
+      if (!paidOrderId) {
+        throw new Error('Cashfree reports the payment link paid but returned no paid order');
+      }
+    }
+    const paymentMethod = paidOrderId ? await this.fetchPaidPaymentGroup(paidOrderId) : undefined;
+    const amountPaid = Number(data.link_amount_paid ?? 0);
+    const amount = Number(data.link_amount ?? 0);
+
+    return {
+      paymentId: linkId,
+      status,
+      amount: status === 'completed' && amountPaid > 0 ? amountPaid : amount,
+      currency: data.link_currency || 'INR',
+      transactionId: paidOrderId ?? linkId,
+      provider: this.getProviderName(),
+      timestamp: new Date(data.link_created_at || Date.now()),
+      metadata: {
+        order_id: linkId,
+        // Same vocabulary as an order, so an expired link reads as an expired payment.
+        order_status: linkStatus === 'PAID' ? 'PAID' : linkStatus || 'ACTIVE',
+        link_status: linkStatus,
+        paymentLinkId: linkId,
+        ...(paidOrderId ? { paidOrderId } : {}),
+        ...(paymentMethod ? { paymentMethod } : {}),
+        ...(data.link_notes ? { order_tags: data.link_notes } : {}),
+      },
+    };
   }
 
   /**

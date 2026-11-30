@@ -13,6 +13,7 @@
  *   payment without it, older than the grace window, is a crashed finalisation and is repaired.
  */
 
+import { isPaymentLinkId } from '@payment/payment-link-id.util';
 import { randomUUID } from 'crypto';
 import {
   computeConfirmationExpiresAt,
@@ -193,6 +194,14 @@ export function isDistinctGatewayPayment(args: {
   const knownOrderIds = resolveKnownOrderIds(args.storedMetadata);
   if (!verifiedTransactionId || knownTransactionIds.size === 0 || knownOrderIds.size === 0) {
     return false;
+  }
+  // Settled through a Cashfree payment link: the attempt's own order stays known, so a payment on
+  // that order (or on another link) is a second charge, not a redelivery of the link payment.
+  const settledOrderId = asNonEmptyString(
+    asJsonRecord(asJsonRecord(args.storedMetadata)?.['callbackAudit'])?.['orderId']
+  );
+  if (isPaymentLinkId(settledOrderId) && settledOrderId !== asNonEmptyString(args.orderId)) {
+    return !knownTransactionIds.has(verifiedTransactionId);
   }
   return (
     !knownTransactionIds.has(verifiedTransactionId) &&

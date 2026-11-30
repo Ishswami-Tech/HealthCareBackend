@@ -59,6 +59,7 @@ import {
 } from '@dtos';
 import type { FastifyRequest } from 'fastify';
 import { resolveClinicUUID } from '@utils/clinic.utils';
+import { isPaymentLinkId, paymentRowIdFromLinkId } from '@payment/payment-link-id.util';
 import { QueueService } from '@queue/src/queue.service';
 import { JobType, JobPriorityLevel } from '@core/types/queue.types';
 import type { PaymentProcessingJobData } from '@queue/src/queue.processor';
@@ -358,8 +359,19 @@ export class PaymentController {
     paymentId?: string,
     orderId?: string
   ): Promise<string | null> {
+    // A payment link id names the payment row it was created for.
+    for (const reference of [orderId, paymentId]) {
+      const linkedPaymentId = paymentRowIdFromLinkId(reference);
+      if (linkedPaymentId) {
+        const linked = await this.databaseService.findPaymentByIdSafe(linkedPaymentId);
+        if (linked?.clinicId) {
+          return linked.clinicId;
+        }
+      }
+    }
     const references = [paymentId, orderId].filter(
-      (value): value is string => typeof value === 'string' && value.trim().length > 0
+      (value): value is string =>
+        typeof value === 'string' && value.trim().length > 0 && !isPaymentLinkId(value)
     );
 
     for (const reference of references) {
@@ -694,11 +706,18 @@ export class PaymentController {
       const dataObj = (
         typeof body['data'] === 'object' && body['data'] !== null ? body['data'] : body
       ) as Record<string, unknown>;
-      const orderId = this.getFirstStringAtPath(dataObj, [
-        ['order', 'order_id'],
-        ['orderId'],
-        ['order_id'],
-      ]);
+      // A payment link payment (PAYMENT_LINK_EVENT, or an order Cashfree created for one of our
+      // links) is settled by the link id: that is the reference the payment record holds, and the
+      // status check asks Cashfree about the link.
+      const linkId = [
+        this.getFirstStringAtPath(dataObj, [['link_id']]),
+        this.getFirstStringAtPath(dataObj, [['order', 'order_tags', 'link_id']]),
+      ].find(isPaymentLinkId);
+      const isLinkEvent =
+        this.getFirstStringAtPath(body, [['type']]).toUpperCase() === 'PAYMENT_LINK_EVENT';
+      const orderId =
+        linkId ||
+        this.getFirstStringAtPath(dataObj, [['order', 'order_id'], ['orderId'], ['order_id']]);
       const appointmentId = this.getFirstStringAtPath(dataObj, [
         ['order', 'order_tags', 'appointmentId'],
         ['order', 'order_meta', 'appointmentId'],
@@ -708,21 +727,27 @@ export class PaymentController {
       const clinicIdFromTags = this.getFirstStringAtPath(dataObj, [
         ['order', 'order_tags', 'clinicId'],
         ['order', 'order_meta', 'clinicId'],
+        ['link_notes', 'clinicId'],
         ['clinicId'],
       ]);
-      const paymentId =
-        this.getFirstStringAtPath(dataObj, [
-          ['payment', 'cf_payment_id'],
-          ['payment', 'payment_id'],
-          ['cf_payment_id'],
-          ['paymentId'],
-          ['payment_id'],
-        ]) || orderId;
-      const paymentStatus = this.getFirstStringAtPath(dataObj, [
-        ['payment', 'payment_status'],
-        ['payment_status'],
-        ['paymentStatus'],
-      ]).toUpperCase();
+      const paymentId = isLinkEvent
+        ? orderId
+        : this.getFirstStringAtPath(dataObj, [
+            ['payment', 'cf_payment_id'],
+            ['payment', 'payment_id'],
+            ['cf_payment_id'],
+            ['paymentId'],
+            ['payment_id'],
+          ]) || orderId;
+      const paymentStatus = isLinkEvent
+        ? this.getFirstStringAtPath(dataObj, [['link_status']]).toUpperCase() === 'PAID'
+          ? 'SUCCESS'
+          : this.getFirstStringAtPath(dataObj, [['link_status']]).toUpperCase()
+        : this.getFirstStringAtPath(dataObj, [
+            ['payment', 'payment_status'],
+            ['payment_status'],
+            ['paymentStatus'],
+          ]).toUpperCase();
       // The delivery's identity: webhook type + payment status (one cf_payment_id sends several).
       const cashfreeEventType = `${this.getFirstStringAtPath(body, [['type'], ['event']])}:${paymentStatus}`;
       const resolvedClinicId =
@@ -731,6 +756,18 @@ export class PaymentController {
         (await this.resolveClinicIdFromPaymentReferences(paymentId, orderId)) ||
         (await this.resolveClinicIdFromAppointment(appointmentId));
 
+      if (!resolvedClinicId && orderId.startsWith('CFPay_')) {
+        // An order Cashfree created for a payment link that does not name its link: the link's
+        // own PAYMENT_LINK_EVENT settles it, so this delivery is acknowledged, not retried.
+        await this.loggingService.log(
+          LogType.PAYMENT,
+          LogLevel.INFO,
+          'Cashfree payment-link order webhook acknowledged (settled by the link event)',
+          'PaymentController',
+          { orderId, paymentStatus }
+        );
+        return { success: true };
+      }
       if (!resolvedClinicId) {
         throw new Error('Clinic ID is required');
       }

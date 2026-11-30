@@ -171,6 +171,13 @@ import {
 } from '@services/billing/billing-payment-finalisation.util';
 import { WhatsAppService } from '@communication/channels/whatsapp/whatsapp.service';
 import { PaymentService } from '@payment/payment.service';
+import type { CashfreePaymentLink } from '@payment/adapters/cashfree/cashfree-payment.adapter';
+import {
+  PAYMENT_LINK_IDS_KEY,
+  buildPaymentLinkId,
+  paymentLinkIdsOf,
+  paymentRowIdFromLinkId,
+} from '@payment/payment-link-id.util';
 import { PaymentHandoffTokenService } from '@payment/payment.handoff-token.service';
 import { ConfigService } from '@config/config.service';
 import type {
@@ -263,6 +270,11 @@ export type SubscriptionView = SubscriptionWithRelations & {
   autoRenew: boolean;
   plan?: SubscriptionWithRelations['plan'] & { billingCycle: string; price: number };
 };
+
+/** One payment link per payment every minute (each one is a message from Cashfree). */
+const PAYMENT_LINK_COOLDOWN_MS = 60_000;
+/** A link sent with less time left than this would expire before the patient can pay. */
+const PAYMENT_LINK_MIN_VALIDITY_MS = 3 * 60_000;
 
 type BillingAccessContext = {
   userId?: string;
@@ -6221,6 +6233,139 @@ export class BillingService {
   }
 
   /**
+   * Sends the patient a Cashfree payment link for an unpaid invoice. Cashfree itself sends the
+   * request to the patient on the merchant's behalf (SMS and WhatsApp, and email when the patient
+   * has one). For when the in-app checkout cannot complete. The link URL stays on the server, so
+   * the backend can also deliver it itself later if needed.
+   *
+   * The link belongs to the invoice's open Cashfree attempt (opened or reused here with the same
+   * checks as "Pay"), is recorded on that payment before it exists, and expires with the
+   * attempt's payment window, so a link payment settles through the normal callback path.
+   */
+  async sendInvoicePaymentLink(
+    invoiceId: string,
+    requester?: BillingAccessContext
+  ): Promise<{ sms: boolean; whatsapp: boolean; email: boolean; expiresAt: string }> {
+    const { invoice: rawInvoice, paymentIntent } = await this.processInvoicePayment(
+      invoiceId,
+      PaymentProvider.CASHFREE,
+      requester
+    );
+    const invoice = this.asRecord(rawInvoice) || {};
+    const clinicId = this.asSafeString(invoice['clinicId']);
+    const resolvedInvoiceId = this.asSafeString(invoice['id']) || invoiceId;
+    const userId = this.asSafeString(invoice['userId']);
+    const invoiceNumber = this.asSafeString(invoice['invoiceNumber']);
+    const orderId = this.asSafeString(paymentIntent.orderId);
+
+    const attempts = await this.paymentStore.listInvoicePayments(resolvedInvoiceId, clinicId);
+    const attempt = attempts
+      .filter(row => isOpenAttempt(row) && attemptOrderId(row) === orderId)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+    if (!attempt) {
+      throw new ConflictException('The payment could not be prepared. Please try again.');
+    }
+
+    const metadata = this.asRecord(attempt.metadata) || {};
+    const expiresAt = new Date(this.asSafeString(metadata[PAYMENT_EXPIRES_AT_KEY]));
+    if (
+      Number.isNaN(expiresAt.getTime()) ||
+      expiresAt.getTime() - Date.now() < PAYMENT_LINK_MIN_VALIDITY_MS
+    ) {
+      throw new ConflictException('The payment window has ended. Please start the payment again.');
+    }
+
+    const user = await this.databaseService.findUserByIdSafe(userId);
+    const phone = this.asSafeString(user?.phone);
+    if (!phone) {
+      throw new BadRequestException('Add a mobile number to your profile to get a payment link.');
+    }
+
+    const linkId = buildPaymentLinkId(attempt.id);
+    let previousLinkIds: string[] = [];
+    // Recorded first (a payment made as soon as the link arrives must already bind to this row),
+    // and the one-per-minute limit is decided in the same compare-and-set write, so two requests
+    // at once send one link.
+    const recorded = await this.paymentStore.mutateMetadata(attempt.id, clinicId, current => {
+      const lastSentAt = Date.parse(this.asSafeString(current['paymentLinkSentAt']));
+      if (Number.isFinite(lastSentAt) && Date.now() - lastSentAt < PAYMENT_LINK_COOLDOWN_MS) {
+        return null;
+      }
+      previousLinkIds = paymentLinkIdsOf(current);
+      return {
+        ...current,
+        [PAYMENT_LINK_IDS_KEY]: [...previousLinkIds, linkId],
+        paymentLinkSentAt: new Date().toISOString(),
+      };
+    });
+    if (recorded === 'unchanged') {
+      throw new BadRequestException(
+        'A payment link was just sent. Please check your SMS and WhatsApp.'
+      );
+    }
+    if (recorded !== 'written') {
+      throw new ConflictException('The payment could not be prepared. Please try again.');
+    }
+    // Only the newest link stays payable. A paid earlier link was already settled above (opening
+    // the attempt checks its links), so these are unpaid ones.
+    await Promise.all(
+      previousLinkIds.map(previous =>
+        this.paymentService.cancelCashfreePaymentLink(clinicId, previous)
+      )
+    );
+
+    const baseUrl = this.getResolvedBackendBaseUrl();
+    const amount = Number(attempt.amount);
+    const purpose = invoiceNumber ? `Invoice ${invoiceNumber}` : 'Consultation fee';
+    const email = this.asSafeString(user?.email);
+    let link: CashfreePaymentLink;
+    try {
+      link = await this.paymentService.createCashfreePaymentLink(clinicId, {
+        linkId,
+        amount: Math.round(amount * 100),
+        currency: 'INR',
+        purpose,
+        customerPhone: phone,
+        ...(user?.name && { customerName: String(user.name) }),
+        ...(email && { customerEmail: email }),
+        expiresAt,
+        notify: { sms: true, email: Boolean(email), whatsapp: true },
+        ...(baseUrl && {
+          notifyUrl: `${baseUrl}/api/v1/payments/cashfree/webhook?clinicId=${encodeURIComponent(clinicId)}`,
+        }),
+        notes: { clinicId, invoiceId: resolvedInvoiceId, paymentId: attempt.id },
+      });
+    } catch (error) {
+      void this.loggingService.log(
+        LogType.PAYMENT,
+        LogLevel.ERROR,
+        `Cashfree payment link could not be created: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        'BillingService.sendInvoicePaymentLink',
+        { clinicId, invoiceId: resolvedInvoiceId, paymentId: attempt.id, linkId }
+      );
+      throw new BadRequestException(
+        'The payment link could not be sent right now. Please try again in a minute.'
+      );
+    }
+
+    void this.loggingService.log(
+      LogType.PAYMENT,
+      LogLevel.INFO,
+      'Invoice payment link sent',
+      'BillingService',
+      { clinicId, invoiceId: resolvedInvoiceId, paymentId: attempt.id, linkId }
+    );
+    return {
+      sms: true,
+      whatsapp: link.whatsapp,
+      email: Boolean(email),
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
+  /**
    * Records an invoice payment attempt: reuses the open row for the same gateway order, closes
    * every other open row as superseded, and inserts a row only when none matches. Serialised per
    * invoice in the store, so two concurrent presses of "Pay" produce one open attempt.
@@ -6492,6 +6637,14 @@ export class BillingService {
           appointmentId: orderId,
         });
         payment = pickCallbackPayment(byOrderIdTx);
+      }
+      // A Cashfree payment link names the payment it was created for; the binding check below
+      // still requires the link id to be recorded on that payment.
+      if (!payment) {
+        const linkedPaymentId = paymentRowIdFromLinkId(orderId);
+        if (linkedPaymentId) {
+          payment = await this.databaseService.findPaymentByIdSafe(linkedPaymentId);
+        }
       }
 
       // Search by order_id stored in metadata across clinic payments (scoped to recent)
@@ -7404,6 +7557,44 @@ export class BillingService {
   }
 
   /**
+   * A payment can also be paid through a Cashfree payment link sent for it, which the gateway
+   * order check does not see. Asks Cashfree about each link recorded on the payment and settles
+   * the payment through the normal callback path when one is paid (newest link first). Returns the
+   * settlement outcome, or null when no link is paid.
+   */
+  private async settlePaidPaymentLinks(
+    row: { id: string; metadata?: unknown },
+    clinicId: string
+  ): Promise<FinalisationOutcome | null> {
+    for (const linkId of [...paymentLinkIdsOf(row.metadata)].reverse()) {
+      let paid = false;
+      try {
+        const status = await this.paymentService.verifyPaymentStatus(clinicId, {
+          orderId: linkId,
+          paymentId: linkId,
+          provider: PaymentProvider.CASHFREE,
+        });
+        paid = String(status.status).toLowerCase() === 'completed';
+      } catch (error) {
+        // A link that cannot be checked never blocks the order check that follows.
+        void this.loggingService.log(
+          LogType.PAYMENT,
+          LogLevel.WARN,
+          `Could not check a payment link with Cashfree: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          'BillingService.settlePaidPaymentLinks',
+          { clinicId, paymentId: row.id, linkId }
+        );
+      }
+      if (paid) {
+        return await this.handlePaymentCallback(clinicId, linkId, linkId, PaymentProvider.CASHFREE);
+      }
+    }
+    return null;
+  }
+
+  /**
    * Asks the gateway about a payment attempt whose window is over, through the normal
    * verification path (the gateway's own answer, amount check, finaliser): a payment the gateway
    * reports paid is finalised here (lost callback). Shared by the invoice / plan payment-window
@@ -7979,6 +8170,13 @@ export class BillingService {
     const payment = await this.databaseService.findPaymentByIdSafe(paymentRecordId);
     if (!payment || payment.clinicId !== clinicId) {
       throw new NotFoundException('Payment record not found for this clinic');
+    }
+    // An open payment may have been paid through a Cashfree payment link sent for it.
+    if (isOpenAttempt(payment)) {
+      const viaLink = await this.settlePaidPaymentLinks(payment, clinicId);
+      if (viaLink) {
+        return viaLink;
+      }
     }
 
     const metadata = this.asRecord(payment.metadata) || {};

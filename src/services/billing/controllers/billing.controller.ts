@@ -1579,6 +1579,33 @@ export class BillingController {
     });
   }
 
+  /**
+   * Sends the patient a Cashfree payment link for an unpaid invoice (Cashfree sends the request
+   * by SMS and WhatsApp, and email when on file): the fallback when the in-app checkout cannot
+   * complete.
+   */
+  @Post('invoices/:id/payment-link')
+  @Roles(Role.SUPER_ADMIN, Role.CLINIC_ADMIN, Role.FINANCE_BILLING, Role.PATIENT, Role.RECEPTIONIST)
+  @RequireResourcePermission('payments', 'create')
+  @RateLimitAPI({ points: 5, duration: 600 })
+  async sendInvoicePaymentLink(
+    @Param('id') invoiceId: string,
+    @Request() req?: ClinicAuthenticatedRequest
+  ) {
+    const result = await this.billingService.sendInvoicePaymentLink(
+      invoiceId,
+      this.buildBillingAccessContext(req)
+    );
+    return {
+      success: true,
+      sms: result.sms,
+      whatsapp: result.whatsapp,
+      email: result.email,
+      expiresAt: result.expiresAt,
+      message: 'Payment link sent.',
+    };
+  }
+
   @Get('appointments/:id/payout-status')
   @Roles(Role.SUPER_ADMIN, Role.CLINIC_ADMIN, Role.FINANCE_BILLING)
   @RequireResourcePermission('payments', 'read')

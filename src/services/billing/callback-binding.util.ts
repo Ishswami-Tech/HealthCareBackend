@@ -13,6 +13,7 @@
  * and nothing the gateway returned contradicts the payment (tags naming another appointment /
  * subscription / clinic, an order id other than the one asked for, a non-INR currency).
  */
+import { paymentLinkIdsOf } from '@payment/payment-link-id.util';
 import {
   asJsonRecord,
   resolveKnownOrderIds,
@@ -51,6 +52,10 @@ function text(value: unknown): string {
 export function recordedOrderIds(payment: CallbackBindingPayment): Set<string> {
   const metadata = asJsonRecord(payment.metadata);
   const ids = resolveKnownOrderIds(payment.metadata);
+  // Cashfree payment links created for this payment (their id is the gateway reference).
+  for (const linkId of paymentLinkIdsOf(payment.metadata)) {
+    ids.add(linkId);
+  }
   for (const value of [
     metadata?.['invoiceNumber'],
     metadata?.['gatewayOrderId'],

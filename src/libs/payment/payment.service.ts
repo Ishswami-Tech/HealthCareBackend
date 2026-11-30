@@ -36,6 +36,11 @@ import {
   EnterpriseEventPayload,
 } from '@core/types';
 import { PaymentProviderFactory } from './adapters/factories/payment-provider.factory';
+import type {
+  CashfreePaymentAdapter,
+  CashfreePaymentLink,
+  CashfreePaymentLinkOptions,
+} from './adapters/cashfree/cashfree-payment.adapter';
 import { PaymentConfigService } from '@config/payment-config.service';
 import { formatCurrencyFromMinorUnits } from '../utils/currency.util';
 import {
@@ -475,6 +480,54 @@ export class PaymentService {
         }
       );
       return undefined;
+    }
+  }
+
+  /**
+   * Creates a Cashfree payment link for the clinic (Cashfree hosts the page and sends it to the
+   * patient by SMS / WhatsApp / email). Only Cashfree offers this; the clinic must have Cashfree configured and enabled.
+   */
+  async createCashfreePaymentLink(
+    clinicId: string,
+    options: CashfreePaymentLinkOptions
+  ): Promise<CashfreePaymentLink> {
+    if (this.isDemoPaymentMode()) {
+      return {
+        linkId: options.linkId,
+        linkUrl: `https://payments-test.cashfree.com/links/demo_${options.linkId}`,
+        status: 'ACTIVE',
+        expiresAt: options.expiresAt.toISOString(),
+        whatsapp: options.notify.whatsapp,
+      };
+    }
+    const adapter = await this.getProviderAdapter(clinicId, PaymentProvider.CASHFREE);
+    const linkCapable = adapter as Partial<Pick<CashfreePaymentAdapter, 'createPaymentLink'>>;
+    if (
+      adapter.getProviderName() !== 'cashfree' ||
+      typeof linkCapable.createPaymentLink !== 'function'
+    ) {
+      throw new Error('Payment links need the Cashfree provider');
+    }
+    return await linkCapable.createPaymentLink.call(adapter, options);
+  }
+
+  /**
+   * Cancels an earlier Cashfree payment link of the clinic so only the newest one can be paid.
+   * Best effort: resolves false when it could not be cancelled (already paid / expired / error).
+   */
+  async cancelCashfreePaymentLink(clinicId: string, linkId: string): Promise<boolean> {
+    if (this.isDemoPaymentMode()) {
+      return true;
+    }
+    try {
+      const adapter = await this.getProviderAdapter(clinicId, PaymentProvider.CASHFREE);
+      const linkCapable = adapter as Partial<Pick<CashfreePaymentAdapter, 'cancelPaymentLink'>>;
+      if (typeof linkCapable.cancelPaymentLink !== 'function') {
+        return false;
+      }
+      return await linkCapable.cancelPaymentLink.call(adapter, linkId);
+    } catch {
+      return false;
     }
   }
 
