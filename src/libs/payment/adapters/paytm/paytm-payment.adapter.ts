@@ -153,8 +153,12 @@ export class PaytmBusinessPaymentAdapter extends BasePaymentAdapter {
     this.merchantId = credentials['merchantId'] || credentials['merchant_id'] || '';
     this.merchantKey = credentials['merchantKey'] || credentials['merchant_key'] || '';
     this.website = credentials['website'] || 'WEBSTAGING';
+    // The clinic admin form stores this as `industryType`.
     this.industryTypeId =
-      credentials['industryTypeId'] || credentials['industry_type_id'] || 'Retail';
+      credentials['industryTypeId'] ||
+      credentials['industry_type_id'] ||
+      credentials['industryType'] ||
+      'Retail';
     this.environment = (credentials['environment'] || 'staging') as 'staging' | 'production';
     this.callbackUrl = credentials['callbackUrl'] || credentials['callback_url'] || '';
 

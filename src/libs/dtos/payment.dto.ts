@@ -25,12 +25,31 @@ import { PaymentProvider } from '@core/types';
  * DTO for provider credentials (subset of fields per provider)
  */
 export class PaymentProviderCredentialsDto {
+  @ApiPropertyOptional({
+    description:
+      'Gateway environment (non-secret), e.g. sandbox / production. Blank keeps the stored value.',
+    example: 'sandbox',
+  })
+  @IsOptional()
+  @IsString()
+  environment?: string;
+
   @ApiPropertyOptional({ description: 'Razorpay Key ID' })
+  @IsOptional()
+  @IsString()
+  keyId?: string;
+
+  @ApiPropertyOptional({ description: 'Razorpay Key Secret' })
+  @IsOptional()
+  @IsString()
+  keySecret?: string;
+
+  @ApiPropertyOptional({ description: 'Razorpay Key ID (legacy name, use keyId)' })
   @IsOptional()
   @IsString()
   razorpayKeyId?: string;
 
-  @ApiPropertyOptional({ description: 'Razorpay Key Secret' })
+  @ApiPropertyOptional({ description: 'Razorpay Key Secret (legacy name, use keySecret)' })
   @IsOptional()
   @IsString()
   razorpayKeySecret?: string;
@@ -141,8 +160,18 @@ export class PaymentProviderResponseDto {
   @ApiPropertyOptional({ description: 'Provider priority' })
   priority?: number;
 
-  @ApiProperty({ description: 'Whether provider has credentials configured' })
+  @ApiProperty({
+    description:
+      "Whether every credential the provider's gateway requires is configured (stored or server-provided)",
+  })
   hasCredentials!: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Stored gateway environment (non-secret), e.g. sandbox / production. Absent when none is stored.',
+    example: 'production',
+  })
+  environment?: string;
 
   @ApiProperty({ description: 'Human-readable provider name' })
   providerName!: string;

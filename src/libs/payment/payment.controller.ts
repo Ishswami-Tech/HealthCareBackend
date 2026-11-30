@@ -69,6 +69,12 @@ import {
   webhookJobId,
   webhookProcessedKey,
 } from '@payment/webhook-dedupe.util';
+import {
+  buildUpdatedPaymentProviders,
+  getMissingRequiredCredentials,
+  getProviderEnvironment,
+  hasProviderCredentials,
+} from '@payment/payment-config-credentials.util';
 
 type BillingServiceLike = {
   assertPublicPaymentIntentAmount: (
@@ -2272,46 +2278,7 @@ export class PaymentController {
       throw new BadRequestException('Payment configuration not found for clinic');
     }
 
-    const mergeCredentials = (
-      existing: Record<string, string> | undefined,
-      incoming: Record<string, string>
-    ): Record<string, string> => {
-      const merged = {
-        ...(existing || {}),
-        ...Object.fromEntries(
-          Object.entries(incoming || {}).filter(
-            ([, value]) => typeof value === 'string' && value.trim().length > 0
-          )
-        ),
-      };
-
-      // The admin DTO uses provider-specific names while adapters consume
-      // provider-neutral names. Normalize once at the persistence boundary.
-      if (merged['cashfreeAppId']) merged['appId'] = merged['cashfreeAppId'];
-      if (merged['cashfreeSecretKey']) merged['secretKey'] = merged['cashfreeSecretKey'];
-      if (merged['phonepeClientId']) merged['clientId'] = merged['phonepeClientId'];
-      if (merged['phonepeClientSecret']) merged['clientSecret'] = merged['phonepeClientSecret'];
-      return merged;
-    };
-
-    const existingPrimary = existingConfig.payment.primary;
-    const primary = {
-      ...dto.primary,
-      credentials: mergeCredentials(
-        existingPrimary?.provider === dto.primary.provider
-          ? existingPrimary.credentials
-          : undefined,
-        dto.primary.credentials
-      ),
-    };
-    const existingFallback = existingConfig.payment.fallback || [];
-    const fallback = (dto.fallback || []).map(entry => {
-      const existing = existingFallback.find(item => item.provider === entry.provider);
-      return {
-        ...entry,
-        credentials: mergeCredentials(existing?.credentials, entry.credentials),
-      };
-    });
+    const { primary, fallback } = buildUpdatedPaymentProviders(existingConfig.payment, dto);
 
     const updatedConfig = {
       clinicId,
@@ -2364,8 +2331,9 @@ export class PaymentController {
 
     switch (provider) {
       case PaymentProvider.RAZORPAY:
-        if (!credentials['razorpayKeyId']) missing.push('razorpayKeyId');
-        if (!credentials['razorpayKeySecret']) missing.push('razorpayKeySecret');
+        // keyId / keySecret are what the adapter and the admin form use; the older
+        // razorpayKeyId / razorpayKeySecret names are still accepted.
+        missing.push(...getMissingRequiredCredentials(provider, credentials));
         break;
       case PaymentProvider.CASHFREE:
         if (!credentials['cashfreeAppId']) missing.push('cashfreeAppId');
@@ -2402,19 +2370,24 @@ export class PaymentController {
         | {
             provider: PaymentProvider;
             enabled: boolean;
-            credentials: Record<string, string>;
+            credentials: Record<string, string> | { encrypted: string };
             priority?: number;
           }
         | undefined
     ): PaymentProviderResponseDto => {
+      const credentials = p?.credentials as Record<string, unknown> | undefined;
       const result: PaymentProviderResponseDto = {
         provider: p?.provider || PaymentProvider.CASHFREE,
         enabled: p?.enabled || false,
-        hasCredentials: !!(p?.credentials && Object.keys(p.credentials).length > 0),
+        hasCredentials: hasProviderCredentials(p?.provider, credentials),
         providerName: p?.provider
           ? p.provider.charAt(0).toUpperCase() + p.provider.slice(1)
           : 'Unknown',
       };
+      const environment = getProviderEnvironment(credentials);
+      if (environment) {
+        result.environment = environment;
+      }
       if (p?.priority) {
         result.priority = p.priority;
       }
