@@ -12,7 +12,7 @@ jest.mock('@infrastructure/logging', () => ({ LoggingService: class LoggingServi
 jest.mock('@config/config.service', () => ({ ConfigService: class ConfigService {} }));
 jest.mock('@infrastructure/database/prisma/monitor-client.util', () => ({
   ...jest.requireActual('@infrastructure/database/prisma/monitor-client.util'),
-  queryMonitor: jest.fn(),
+  queryMonitorReusingConnection: jest.fn(),
 }));
 
 const sentinelReplies: Record<string, unknown> = {};
@@ -26,19 +26,24 @@ jest.mock('ioredis', () =>
   }))
 );
 
-import { queryMonitor } from '@infrastructure/database/prisma/monitor-client.util';
+import { queryMonitorReusingConnection } from '@infrastructure/database/prisma/monitor-client.util';
 import { PostgresClusterTopologyService } from '@services/health/postgres-cluster-topology.service';
 import { DragonflyClusterTopologyService } from '@services/health/dragonfly-cluster-topology.service';
 
-const queryMonitorMock = queryMonitor as jest.MockedFunction<typeof queryMonitor>;
+const queryMonitorMock = queryMonitorReusingConnection as jest.MockedFunction<
+  typeof queryMonitorReusingConnection
+>;
 
 /** A ConfigService double backed by a plain map. */
 function configWith(env: Record<string, string>) {
   return { getEnv: (key: string): string | undefined => env[key] } as never;
 }
 
-function postgresService(env: Record<string, string>): PostgresClusterTopologyService {
-  return new PostgresClusterTopologyService(configWith(env));
+function postgresService(
+  env: Record<string, string>,
+  loggingService?: { log: jest.Mock }
+): PostgresClusterTopologyService {
+  return new PostgresClusterTopologyService(configWith(env), loggingService as never);
 }
 
 function dragonflyService(env: Record<string, string>): DragonflyClusterTopologyService {
@@ -132,6 +137,107 @@ describe('Database cluster table', () => {
       source: 'unavailable',
     });
     expect(queryMonitorMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('Database cluster table: monitor failures', () => {
+  const ROWS = [
+    {
+      nodeid: '1',
+      nodename: 'node_1',
+      nodehost: '10.201.0.5',
+      reportedstate: 'primary',
+      goalstate: 'primary',
+      health: 1,
+    },
+  ];
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('reads through its own reused monitor connection, not a fresh one per request', async () => {
+    queryMonitorMock.mockResolvedValue(ROWS as never);
+
+    await postgresService(MONITOR_ENV).getTopology();
+
+    expect(queryMonitorMock).toHaveBeenCalledWith(
+      MONITOR_ENV.MONITOR_URI,
+      expect.any(String),
+      'cluster-topology'
+    );
+  });
+
+  it('logs one warning per 10 minutes while the monitor keeps failing, with the count', async () => {
+    jest.useFakeTimers({ now: new Date('2026-11-30T03:00:00Z') });
+    const logger = { log: jest.fn().mockResolvedValue(undefined) };
+    const service = postgresService(MONITOR_ENV, logger);
+    queryMonitorMock.mockRejectedValue(new Error('timeout expired'));
+
+    for (let minute = 0; minute < 3; minute += 1) {
+      await service.getTopology();
+      jest.setSystemTime(Date.now() + 60_000);
+    }
+    expect(logger.log).toHaveBeenCalledTimes(1);
+
+    jest.setSystemTime(new Date('2026-11-30T03:11:00Z'));
+    await service.getTopology();
+
+    expect(logger.log).toHaveBeenCalledTimes(2);
+    expect(logger.log.mock.calls[1]?.[4]).toEqual({
+      error: 'timeout expired',
+      failuresSinceLastWarning: 2,
+    });
+  });
+
+  it('stays quiet while the monitor flaps: at most one warning and one recovery line per 10 minutes', async () => {
+    jest.useFakeTimers({ now: new Date('2026-11-30T03:00:00Z') });
+    const logger = { log: jest.fn().mockResolvedValue(undefined) };
+    const service = postgresService(MONITOR_ENV, logger);
+
+    // Fail and answer alternately, one read per 30 s (past the 20 s cache), for 8 minutes.
+    for (let step = 0; step < 16; step += 1) {
+      if (step % 2 === 0) {
+        queryMonitorMock.mockRejectedValueOnce(new Error('timeout expired'));
+      } else {
+        queryMonitorMock.mockResolvedValueOnce(ROWS as never);
+      }
+      await service.getTopology();
+      jest.setSystemTime(Date.now() + 30_000);
+    }
+
+    const messages = logger.log.mock.calls.map(call => String(call[2]));
+    expect(messages).toEqual([
+      'Failed to read database cluster topology from the HA monitor',
+      'HA monitor answered again: database cluster topology is live',
+    ]);
+  });
+
+  it('says once that the monitor answers again, and keeps serving the last snapshot meanwhile', async () => {
+    jest.useFakeTimers({ now: new Date('2026-11-30T03:00:00Z') });
+    const logger = { log: jest.fn().mockResolvedValue(undefined) };
+    const service = postgresService(MONITOR_ENV, logger);
+
+    queryMonitorMock.mockResolvedValueOnce(ROWS as never);
+    await service.getTopology();
+    jest.setSystemTime(Date.now() + 30_000);
+    queryMonitorMock.mockRejectedValueOnce(new Error('timeout expired'));
+    const duringOutage = await service.getTopology();
+    expect(duringOutage.source).toBe('live');
+    expect(duringOutage.nodes).toHaveLength(1);
+
+    jest.setSystemTime(Date.now() + 30_000);
+    queryMonitorMock.mockResolvedValueOnce(ROWS as never);
+    await service.getTopology();
+    jest.setSystemTime(Date.now() + 30_000);
+    queryMonitorMock.mockResolvedValueOnce(ROWS as never);
+    await service.getTopology();
+
+    const messages = logger.log.mock.calls.map(call => String(call[2]));
+    expect(messages).toEqual([
+      'Failed to read database cluster topology from the HA monitor',
+      'HA monitor answered again: database cluster topology is live',
+    ]);
   });
 });
 

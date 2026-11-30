@@ -9,7 +9,7 @@ import {
 } from '@core/types';
 import {
   MONITOR_NODE_FILTER,
-  queryMonitor,
+  queryMonitorReusingConnection,
 } from '@infrastructure/database/prisma/monitor-client.util';
 import { resolveServerName } from '@services/health/cluster-server-names';
 
@@ -25,6 +25,13 @@ function toHealthy(health: number): boolean | null {
  * or noise. A short in-memory cache keeps repeated dashboard refreshes from re-querying the
  * monitor every time; MONITOR_URI being unset (most replicas don't have it) degrades to
  * 'unavailable' rather than breaking the rest of the dashboard.
+ *
+ * The read keeps its own monitor connection open (separate from the primary tracker's, so a slow
+ * dashboard read never delays failover handling): a fresh TLS + SCRAM connection to the monitor in
+ * Europe used most of the 2 s budget, so uptime checks of the dashboard every minute timed out
+ * dozens of times a day ("Failed to read database cluster topology"). Failures are logged at most
+ * once per WARN_INTERVAL_MS (with the number of failures each warning stands for), and one line
+ * says the monitor answers again after a logged failure, so a flapping monitor stays quiet too.
  */
 interface ClusterTopologyRow {
   nodeid: string;
@@ -38,7 +45,14 @@ interface ClusterTopologyRow {
 @Injectable()
 export class PostgresClusterTopologyService {
   private static readonly CACHE_TTL_MS = 20000;
+  private static readonly WARN_INTERVAL_MS = 10 * 60 * 1000;
   private cached: { nodes: DatabaseClusterNode[]; timestamp: number } | null = null;
+  /** When the last failure warning was logged (kept across recoveries: the rate limit). */
+  private lastFailureWarningAt = 0;
+  /** Failures since the last warning that were not logged on their own. */
+  private suppressedFailures = 0;
+  /** A failure warning was logged and no answer has been logged since. */
+  private failureLogged = false;
 
   constructor(
     @Optional()
@@ -65,9 +79,10 @@ export class PostgresClusterTopologyService {
     try {
       // nodeid is bigint in Postgres - node-postgres returns bigint columns as strings by
       // default (to avoid silent precision loss), not numbers.
-      const rows = await queryMonitor<ClusterTopologyRow>(
+      const rows = await queryMonitorReusingConnection<ClusterTopologyRow>(
         monitorUri,
-        `SELECT nodeid, nodename, nodehost, reportedstate, goalstate, health FROM pgautofailover.node WHERE ${MONITOR_NODE_FILTER} ORDER BY nodeid`
+        `SELECT nodeid, nodename, nodehost, reportedstate, goalstate, health FROM pgautofailover.node WHERE ${MONITOR_NODE_FILTER} ORDER BY nodeid`,
+        'cluster-topology'
       );
 
       const nodes: DatabaseClusterNode[] = rows.map(row => ({
@@ -82,18 +97,50 @@ export class PostgresClusterTopologyService {
       }));
 
       this.cached = { nodes, timestamp: Date.now() };
+      this.noteMonitorAnswered();
       return { nodes, source: 'live' };
     } catch (error) {
-      void this.loggingService?.log(
-        LogType.DATABASE,
-        LogLevel.WARN,
-        'Failed to read database cluster topology from the HA monitor',
-        'PostgresClusterTopologyService',
-        { error: error instanceof Error ? error.message : String(error) }
-      );
+      this.noteMonitorFailed(error);
       // Serve the last known-good snapshot rather than blanking the dashboard on one
       // transient monitor hiccup - same trade-off the app-replica topology view makes.
       return { nodes: this.cached?.nodes ?? [], source: this.cached ? 'live' : 'unavailable' };
     }
+  }
+
+  /** Logs the first failure and then at most one warning per WARN_INTERVAL_MS. */
+  private noteMonitorFailed(error: unknown): void {
+    const now = Date.now();
+    if (now - this.lastFailureWarningAt < PostgresClusterTopologyService.WARN_INTERVAL_MS) {
+      this.suppressedFailures += 1;
+      return;
+    }
+    void this.loggingService?.log(
+      LogType.DATABASE,
+      LogLevel.WARN,
+      'Failed to read database cluster topology from the HA monitor',
+      'PostgresClusterTopologyService',
+      {
+        error: error instanceof Error ? error.message : String(error),
+        failuresSinceLastWarning: this.suppressedFailures,
+      }
+    );
+    this.lastFailureWarningAt = now;
+    this.suppressedFailures = 0;
+    this.failureLogged = true;
+  }
+
+  /** After a logged failure, says once that the monitor answers again. */
+  private noteMonitorAnswered(): void {
+    if (!this.failureLogged) {
+      return;
+    }
+    void this.loggingService?.log(
+      LogType.DATABASE,
+      LogLevel.INFO,
+      'HA monitor answered again: database cluster topology is live',
+      'PostgresClusterTopologyService',
+      { failuresSinceLastWarning: this.suppressedFailures }
+    );
+    this.failureLogged = false;
   }
 }
