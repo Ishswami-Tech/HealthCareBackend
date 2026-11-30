@@ -17,6 +17,7 @@
  *   PUT    health-library/:id/translations/:language       save a staff translation — author roles
  *   POST   health-library/:id/translations/refresh         (re)make machine translations now — author roles
  *
+ *   GET    health-library/doctor-talks        the doctor's YouTube videos by playlist (any reader; cached)
  *   GET    health-library/categories          treatment-type categories with post counts (any reader)
  *   POST   health-library/categories          add — DOCTOR/CLINIC_ADMIN/SUPER_ADMIN
  *   PATCH  health-library/categories/:categoryId   rename (moves its posts) / names / order — same roles
@@ -58,6 +59,7 @@ import {
   UpsertHealthLibraryTranslationDto,
 } from '@dtos/health-library.dto';
 import type {
+  DoctorTalksResponse,
   HealthLibraryCategoryListResponse,
   HealthLibraryCategoryResponse,
   HealthLibraryListResponse,
@@ -70,6 +72,7 @@ import type { MulterFile } from '@services/patient-visits/utils/fastify-file.dec
 import { HealthLibraryService } from '@services/health-library/health-library.service';
 import { HealthLibraryCategoryService } from '@services/health-library/health-library-category.service';
 import { HealthLibraryTranslationService } from '@services/health-library/health-library-translation.service';
+import { DoctorTalksService } from '@services/health-library/doctor-talks.service';
 import type { HealthLibraryActor } from '@services/health-library/health-library.types';
 
 const AUTHOR_ROLES: Role[] = [Role.DOCTOR, Role.RECEPTIONIST, Role.CLINIC_ADMIN, Role.SUPER_ADMIN];
@@ -91,8 +94,22 @@ export class HealthLibraryController {
   constructor(
     private readonly healthLibraryService: HealthLibraryService,
     private readonly categoryService: HealthLibraryCategoryService,
-    private readonly translationService: HealthLibraryTranslationService
+    private readonly translationService: HealthLibraryTranslationService,
+    private readonly doctorTalksService: DoctorTalksService
   ) {}
+
+  // ---------------------------------------------------------------------------
+  // Doctor Talks (declared before `:id` routes)
+  // ---------------------------------------------------------------------------
+
+  @Get('doctor-talks')
+  @ApiOperation({
+    summary: "The doctor's YouTube videos by playlist (from YouTube, cached for a few hours)",
+  })
+  async doctorTalks(@Request() req: ClinicAuthenticatedRequest): Promise<DoctorTalksResponse> {
+    this.requireClinic(req);
+    return this.doctorTalksService.get();
+  }
 
   // ---------------------------------------------------------------------------
   // Categories (declared before `:id` routes)

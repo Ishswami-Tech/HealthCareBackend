@@ -515,6 +515,38 @@ export interface HealthLibraryCategoryListResponse {
   items: HealthLibraryCategoryResponse[];
 }
 
+/** One video of a Doctor Talks playlist (opened in YouTube). */
+export interface DoctorTalksVideoResponse {
+  id: string;
+  title: string;
+  /** When the video was published (ISO), when YouTube reports it. */
+  publishedAt: string | null;
+  thumbnailUrl: string;
+  /** Opens the video in YouTube, inside its playlist. */
+  url: string;
+}
+
+export interface DoctorTalksPlaylistResponse {
+  id: string;
+  title: string;
+  thumbnailUrl: string | null;
+  url: string;
+  videos: DoctorTalksVideoResponse[];
+  /**
+   * False when only the newest videos are listed (public feed, 15 per playlist); the playlist
+   * link shows the rest on YouTube.
+   */
+  complete: boolean;
+}
+
+/** GET /health-library/doctor-talks: the doctor's YouTube channel, by playlist. */
+export interface DoctorTalksResponse {
+  channel: { id: string; title: string; url: string };
+  playlists: DoctorTalksPlaylistResponse[];
+  source: 'youtube-api' | 'youtube-feed';
+  fetchedAt: string;
+}
+
 export interface HealthLibraryTranslationResponse {
   language: HealthLibraryLanguage;
   title: string;

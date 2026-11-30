@@ -8,6 +8,8 @@ import { HealthLibraryService } from '@services/health-library/health-library.se
 import { HealthLibraryCategoryService } from '@services/health-library/health-library-category.service';
 import { HealthLibraryTranslationService } from '@services/health-library/health-library-translation.service';
 import { GoogleTranslateClient } from '@services/health-library/google-translate.client';
+import { DoctorTalksService } from '@services/health-library/doctor-talks.service';
+import { YouTubeClient } from '@services/health-library/youtube.client';
 
 @Module({
   imports: [CacheModule, StorageModule, EventsModule, HttpModule],
@@ -17,6 +19,8 @@ import { GoogleTranslateClient } from '@services/health-library/google-translate
     HealthLibraryCategoryService,
     HealthLibraryTranslationService,
     GoogleTranslateClient,
+    DoctorTalksService,
+    YouTubeClient,
   ],
   exports: [HealthLibraryService],
 })
