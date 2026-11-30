@@ -15,8 +15,10 @@
  */
 
 import { HealthLibraryService } from '@services/health-library/health-library.service';
+import type { HealthLibraryTranslationService } from '@services/health-library/health-library-translation.service';
 import type {
   HealthLibraryActor,
+  HealthLibraryCategoryCountRow,
   HealthLibraryPostDelegate,
   HealthLibraryPostRow,
 } from '@services/health-library/health-library.types';
@@ -62,6 +64,8 @@ export interface HealthLibraryHarness {
     [Buffer, string, AssetType, string, (boolean | undefined)?]
   >;
   deleteAsset: jest.Mock<Promise<boolean>, [string]>;
+  /** HealthLibraryTranslationService stand-in: `localize` passes posts through untouched. */
+  translations: { localize: jest.Mock; schedule: jest.Mock };
   /** Audit info passed to the nth `executeHealthcareWrite` call (0-based). */
   auditOf: (callIndex?: number) => AuditInfo;
 }
@@ -79,6 +83,7 @@ function createDelegateMock(store?: PostStore): DelegateMock {
       update: jest.fn<Promise<HealthLibraryPostRow>, [PrismaDelegateArgs]>(),
       updateMany: jest.fn<Promise<{ count: number }>, [PrismaDelegateArgs]>(),
       count: jest.fn<Promise<number>, [PrismaDelegateArgs]>(),
+      groupBy: jest.fn<Promise<HealthLibraryCategoryCountRow[]>, [PrismaDelegateArgs]>(),
     };
   }
   const { delegate } = store;
@@ -89,6 +94,7 @@ function createDelegateMock(store?: PostStore): DelegateMock {
     update: jest.fn(delegate.update),
     updateMany: jest.fn(delegate.updateMany),
     count: jest.fn(delegate.count),
+    groupBy: jest.fn(delegate.groupBy),
   };
 }
 
@@ -122,13 +128,18 @@ function buildHarness(store?: PostStore): HealthLibraryHarness {
     [Buffer, string, AssetType, string, (boolean | undefined)?]
   >();
   const deleteAsset = jest.fn<Promise<boolean>, [string]>().mockResolvedValue(true);
+  const translations = {
+    localize: jest.fn(<T>(posts: readonly T[]): Promise<T[]> => Promise.resolve([...posts])),
+    schedule: jest.fn(),
+  };
 
   const service = new HealthLibraryService(
     { executeHealthcareRead, executeHealthcareWrite } as unknown as DatabaseService,
     { log } as unknown as LoggingService,
     { emit } as unknown as EventService,
     { uploadFile, deleteAsset } as unknown as StaticAssetService,
-    cache as unknown as CacheService
+    cache as unknown as CacheService,
+    translations as unknown as HealthLibraryTranslationService
   );
 
   return {
@@ -141,6 +152,7 @@ function buildHarness(store?: PostStore): HealthLibraryHarness {
     log,
     uploadFile,
     deleteAsset,
+    translations,
     auditOf: (callIndex = 0): AuditInfo => {
       const audit = executeHealthcareWrite.mock.calls[callIndex]?.[1] as AuditInfo | undefined;
       if (!audit) {
@@ -169,6 +181,7 @@ export function makeRow(overrides: Partial<HealthLibraryPostRow> = {}): HealthLi
     videoDurationSeconds: null,
     sections: [{ heading: 'Move a little', body: 'Walk for 30 minutes most days.' }],
     whenToSeeDoctor: null,
+    language: 'en',
     viewCount: 3,
     publishedAt: new Date('2026-09-01T00:00:00.000Z'),
     createdAt: new Date('2026-08-30T00:00:00.000Z'),

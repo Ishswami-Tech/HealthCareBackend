@@ -11,6 +11,16 @@
  *   POST   health-library/:id/cover-image    multipart cover image upload (409 if the cover keeps being
  *                                            replaced by concurrent uploads; the new object is then discarded)
  *   DELETE health-library/:id                soft delete — DOCTOR/CLINIC_ADMIN/SUPER_ADMIN only
+ *
+ *   Reads take `?lang=en|hi|mr` and return posts translated into it where possible.
+ *   GET    health-library/:id/translations                 the post's translations — author roles
+ *   PUT    health-library/:id/translations/:language       save a staff translation — author roles
+ *   POST   health-library/:id/translations/refresh         (re)make machine translations now — author roles
+ *
+ *   GET    health-library/categories          treatment-type categories with post counts (any reader)
+ *   POST   health-library/categories          add — DOCTOR/CLINIC_ADMIN/SUPER_ADMIN
+ *   PATCH  health-library/categories/:categoryId   rename (moves its posts) / names / order — same roles
+ *   DELETE health-library/categories/:categoryId   delete an empty category — same roles
  */
 
 import {
@@ -24,6 +34,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Request,
   UseGuards,
@@ -36,21 +47,34 @@ import { Roles } from '@core/decorators/roles.decorator';
 import { Role } from '@core/types/enums.types';
 import type { ClinicAuthenticatedRequest } from '@core/types/clinic.types';
 import {
+  CreateHealthLibraryCategoryDto,
   CreateHealthLibraryPostDto,
+  HealthLibraryLanguageQueryDto,
+  ListHealthLibraryCategoriesQueryDto,
   ListHealthLibraryQueryDto,
+  RefreshHealthLibraryTranslationsDto,
+  UpdateHealthLibraryCategoryDto,
   UpdateHealthLibraryPostDto,
+  UpsertHealthLibraryTranslationDto,
 } from '@dtos/health-library.dto';
 import type {
+  HealthLibraryCategoryListResponse,
+  HealthLibraryCategoryResponse,
   HealthLibraryListResponse,
   HealthLibraryPostResponse,
+  HealthLibraryTranslationListResponse,
+  HealthLibraryTranslationResponse,
 } from '@dtos/health-library.dto';
 import { FastifyFile } from '@services/patient-visits/utils/fastify-file.decorator';
 import type { MulterFile } from '@services/patient-visits/utils/fastify-file.decorator';
 import { HealthLibraryService } from '@services/health-library/health-library.service';
+import { HealthLibraryCategoryService } from '@services/health-library/health-library-category.service';
+import { HealthLibraryTranslationService } from '@services/health-library/health-library-translation.service';
 import type { HealthLibraryActor } from '@services/health-library/health-library.types';
 
 const AUTHOR_ROLES: Role[] = [Role.DOCTOR, Role.RECEPTIONIST, Role.CLINIC_ADMIN, Role.SUPER_ADMIN];
 const DELETE_ROLES: Role[] = [Role.DOCTOR, Role.CLINIC_ADMIN, Role.SUPER_ADMIN];
+const CATEGORY_ROLES: Role[] = [Role.DOCTOR, Role.CLINIC_ADMIN, Role.SUPER_ADMIN];
 
 const COVER_IMAGE_BODY_SCHEMA = {
   schema: {
@@ -64,7 +88,63 @@ const COVER_IMAGE_BODY_SCHEMA = {
 @Controller('health-library')
 @UseGuards(JwtAuthGuard, RolesGuard, ClinicGuard)
 export class HealthLibraryController {
-  constructor(private readonly healthLibraryService: HealthLibraryService) {}
+  constructor(
+    private readonly healthLibraryService: HealthLibraryService,
+    private readonly categoryService: HealthLibraryCategoryService,
+    private readonly translationService: HealthLibraryTranslationService
+  ) {}
+
+  // ---------------------------------------------------------------------------
+  // Categories (declared before `:id` routes)
+  // ---------------------------------------------------------------------------
+
+  @Get('categories')
+  @ApiOperation({
+    summary:
+      'List treatment-type categories with post counts (patients only get categories that have published posts)',
+  })
+  async listCategories(
+    @Query() query: ListHealthLibraryCategoriesQueryDto,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<HealthLibraryCategoryListResponse> {
+    return this.categoryService.list(this.requireClinic(req), query, this.isAuthor(req));
+  }
+
+  @Post('categories')
+  @Roles(...CATEGORY_ROLES)
+  @ApiOperation({ summary: 'Add a category (missing Hindi/Marathi names are machine-translated)' })
+  async createCategory(
+    @Body() dto: CreateHealthLibraryCategoryDto,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<HealthLibraryCategoryResponse> {
+    return this.categoryService.create(this.requireClinic(req), dto, this.actor(req));
+  }
+
+  @Patch('categories/:categoryId')
+  @Roles(...CATEGORY_ROLES)
+  @ApiOperation({ summary: 'Rename / reorder a category (renaming moves its posts)' })
+  async updateCategory(
+    @Param('categoryId') categoryId: string,
+    @Body() dto: UpdateHealthLibraryCategoryDto,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<HealthLibraryCategoryResponse> {
+    return this.categoryService.update(categoryId, this.requireClinic(req), dto, this.actor(req));
+  }
+
+  @Delete('categories/:categoryId')
+  @Roles(...CATEGORY_ROLES)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: 'Delete a category that has no posts (409 otherwise)' })
+  async removeCategory(
+    @Param('categoryId') categoryId: string,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<void> {
+    await this.categoryService.remove(categoryId, this.requireClinic(req), this.actor(req));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Posts
+  // ---------------------------------------------------------------------------
 
   @Get()
   @ApiOperation({ summary: 'List health library posts (patients see published content only)' })
@@ -81,13 +161,15 @@ export class HealthLibraryController {
   })
   async getById(
     @Param('id') id: string,
+    @Query() query: HealthLibraryLanguageQueryDto,
     @Request() req: ClinicAuthenticatedRequest
   ): Promise<HealthLibraryPostResponse> {
     return this.healthLibraryService.getById(
       id,
       this.requireClinic(req),
       this.isAuthor(req),
-      this.actor(req)
+      this.actor(req),
+      query.lang
     );
   }
 
@@ -146,6 +228,54 @@ export class HealthLibraryController {
       id,
       this.requireClinic(req),
       file,
+      this.actor(req)
+    );
+  }
+
+  @Get(':id/translations')
+  @Roles(...AUTHOR_ROLES)
+  @ApiOperation({ summary: "A post's translations (outdated ones flagged)" })
+  async listTranslations(
+    @Param('id') id: string,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<HealthLibraryTranslationListResponse> {
+    return this.translationService.list(id, this.requireClinic(req));
+  }
+
+  @Put(':id/translations/:language')
+  @Roles(...AUTHOR_ROLES)
+  @ApiOperation({ summary: 'Save a staff translation of a post (never replaced by machine ones)' })
+  async saveTranslation(
+    @Param('id') id: string,
+    @Param('language') language: string,
+    @Body() dto: UpsertHealthLibraryTranslationDto,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<HealthLibraryTranslationResponse> {
+    return this.translationService.saveManual(
+      id,
+      this.requireClinic(req),
+      language,
+      dto,
+      this.actor(req)
+    );
+  }
+
+  @Post(':id/translations/refresh')
+  @Roles(...AUTHOR_ROLES)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Make missing / outdated machine translations now (force=true also replaces staff ones); 503 when translation is not configured',
+  })
+  async refreshTranslations(
+    @Param('id') id: string,
+    @Body() dto: RefreshHealthLibraryTranslationsDto,
+    @Request() req: ClinicAuthenticatedRequest
+  ): Promise<HealthLibraryTranslationListResponse> {
+    return this.translationService.refresh(
+      id,
+      this.requireClinic(req),
+      dto.force ?? false,
       this.actor(req)
     );
   }

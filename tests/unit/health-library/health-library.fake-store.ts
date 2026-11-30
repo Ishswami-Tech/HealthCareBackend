@@ -162,6 +162,7 @@ export function createPostStore(
       rows = updated;
       return { count: matched.length };
     },
+    groupBy: () => Promise.reject(new Error('fake store: groupBy is not supported')),
     create: () => Promise.reject(new Error('fake store: create is not supported')),
     update: () => Promise.reject(new Error('fake store: update is not supported')),
   };

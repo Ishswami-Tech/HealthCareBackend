@@ -7,6 +7,10 @@
  * EXISTS) of the HealthLibraryPost model, with the definition Prisma would emit.
  * This spec derives all expectations from schema.prisma, so a new model field that
  * the migration forgets fails here instead of 500-ing in production.
+ *
+ * Columns added AFTER the table shipped live in a later migration (LATER_MIGRATIONS):
+ * migrations run in order, so on a fresh install they also arrive through that
+ * migration's ADD COLUMN IF NOT EXISTS rather than the original CREATE TABLE.
  */
 
 import { readFileSync } from 'fs';
@@ -19,6 +23,9 @@ const MIGRATION_PATH = resolve(
   PRISMA_DIR,
   'migrations/20261003000000_add_health_library_posts/migration.sql'
 );
+
+/** Later migrations that add columns to health_library_posts, oldest first. */
+const LATER_MIGRATIONS = ['20261130000000_health_library_i18n_categories'];
 
 const MODEL_NAME = 'HealthLibraryPost';
 const SCALAR_SQL_TYPES: Readonly<Record<string, string>> = {
@@ -191,7 +198,19 @@ const missingFrom = (sql: string, expected: readonly string[]): string[] =>
 const schemaText = readFileSync(SCHEMA_PATH, 'utf8');
 const model = parseModel(schemaText);
 const sql = normalizeSql(readFileSync(MIGRATION_PATH, 'utf8'));
+const laterSql = normalizeSql(
+  LATER_MIGRATIONS.map(name =>
+    readFileSync(resolve(PRISMA_DIR, `migrations/${name}/migration.sql`), 'utf8')
+  ).join('\n')
+);
+const laterColumns = new Set(
+  [
+    ...laterSql.matchAll(/ALTER TABLE "health_library_posts" ADD COLUMN IF NOT EXISTS "(\w+)"/g),
+  ].map(match => match[1] ?? '')
+);
 const nonKeyColumns = model.columns.filter(column => !column.isKey);
+const originalColumns = model.columns.filter(column => !laterColumns.has(column.column));
+const originalNonKeyColumns = originalColumns.filter(column => !column.isKey);
 const createTableBody =
   /CREATE TABLE IF NOT EXISTS "health_library_posts" \( (.*?) \);/.exec(sql)?.[1] ?? '';
 
@@ -223,17 +242,30 @@ describe('health library migration vs schema.prisma', () => {
     it.each(nonKeyColumns.map(column => [column.column, column] as const))(
       'asserts "%s" with ALTER TABLE ... ADD COLUMN IF NOT EXISTS, exactly as Prisma defines it',
       (_name, column) => {
-        expect(sql).toContain(addColumnStatement(model.table, column));
+        const inOriginal = sql.includes(addColumnStatement(model.table, column));
+        const inLater = laterSql.includes(addColumnStatement(model.table, column));
+        expect(inOriginal || inLater).toBe(true);
       }
     );
 
     it('has no ADD COLUMN that is missing IF NOT EXISTS, and none for a column the model lacks', () => {
       expect(sql).not.toMatch(/ADD COLUMN (?!IF NOT EXISTS)/);
+      expect(laterSql).not.toMatch(/ADD COLUMN (?!IF NOT EXISTS)/);
       const added = [...sql.matchAll(/ADD COLUMN IF NOT EXISTS "(\w+)"/g)].map(match => match[1]);
-      expect(added.sort()).toEqual(nonKeyColumns.map(column => column.column).sort());
+      expect(added.sort()).toEqual(originalNonKeyColumns.map(column => column.column).sort());
+      expect([...laterColumns].every(name => nonKeyColumns.some(c => c.column === name))).toBe(
+        true
+      );
     });
 
-    it.each(model.columns.map(column => [column.column, column] as const))(
+    it('adds the post language in a later migration with a default, so existing rows backfill', () => {
+      expect(laterColumns.has('language')).toBe(true);
+      expect(laterSql).toContain(
+        `ALTER TABLE "health_library_posts" ADD COLUMN IF NOT EXISTS "language" TEXT NOT NULL DEFAULT 'en';`
+      );
+    });
+
+    it.each(originalColumns.map(column => [column.column, column] as const))(
       'declares "%s" in CREATE TABLE IF NOT EXISTS for fresh installs',
       (_name, column) => {
         expect(createTableBody).toContain(`"${column.column}" ${column.definition}`);
@@ -321,9 +353,9 @@ describe('health library migration vs schema.prisma', () => {
       expect(
         missingFrom(
           withoutHealing,
-          nonKeyColumns.map(column => addColumnStatement(model.table, column))
+          originalNonKeyColumns.map(column => addColumnStatement(model.table, column))
         )
-      ).toHaveLength(nonKeyColumns.length);
+      ).toHaveLength(originalNonKeyColumns.length);
       expect(
         missingFrom(withoutHealing, [addValueStatement('HealthLibraryStatus', 'ARCHIVED')])
       ).toHaveLength(1);

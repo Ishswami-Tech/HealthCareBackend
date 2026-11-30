@@ -14,6 +14,7 @@ import type { TransformFnParams } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -36,6 +37,29 @@ export type HealthLibraryMediaTypeValue = (typeof HEALTH_LIBRARY_MEDIA_TYPES)[nu
 export const HEALTH_LIBRARY_STATUSES = ['DRAFT', 'PUBLISHED', 'ARCHIVED'] as const;
 export type HealthLibraryStatusValue = (typeof HEALTH_LIBRARY_STATUSES)[number];
 
+/** Languages a post can be written in and read in (ISO 639-1): English, Hindi, Marathi. */
+export const HEALTH_LIBRARY_LANGUAGES = ['en', 'hi', 'mr'] as const;
+export type HealthLibraryLanguage = (typeof HEALTH_LIBRARY_LANGUAGES)[number];
+export const DEFAULT_HEALTH_LIBRARY_LANGUAGE: HealthLibraryLanguage = 'en';
+
+/**
+ * Where the text of a returned post comes from:
+ *   ORIGINAL - the post as written (no other language asked for, or it is already in it)
+ *   MACHINE  - Google Translate of the original
+ *   MANUAL   - a translation corrected by staff
+ *   PENDING  - no usable translation yet: the original is returned and one is being made
+ */
+export const HEALTH_LIBRARY_TRANSLATION_STATUSES = [
+  'ORIGINAL',
+  'MACHINE',
+  'MANUAL',
+  'PENDING',
+] as const;
+export type HealthLibraryTranslationStatus = (typeof HEALTH_LIBRARY_TRANSLATION_STATUSES)[number];
+
+export const HEALTH_LIBRARY_TRANSLATION_SOURCES = ['MACHINE', 'MANUAL'] as const;
+export type HealthLibraryTranslationSource = (typeof HEALTH_LIBRARY_TRANSLATION_SOURCES)[number];
+
 const TITLE_MAX_LENGTH = 200;
 const CATEGORY_MAX_LENGTH = 60;
 const READ_TIME_MAX_LENGTH = 40;
@@ -45,6 +69,7 @@ const SECTION_HEADING_MAX_LENGTH = 150;
 const SECTION_BODY_MAX_LENGTH = 4000;
 const MAX_SECTIONS = 30;
 const MAX_VIDEO_DURATION_SECONDS = 24 * 60 * 60;
+const MAX_CATEGORY_SORT_ORDER = 10000;
 
 /** Video links must be absolute https URLs (no host allow-list; no http/ftp/javascript). */
 export const HEALTH_LIBRARY_URL_OPTIONS = {
@@ -160,6 +185,15 @@ export class CreateHealthLibraryPostDto {
   @IsOptional()
   @WhenToSeeDoctorRules()
   whenToSeeDoctor?: string;
+
+  @ApiPropertyOptional({
+    enum: HEALTH_LIBRARY_LANGUAGES,
+    default: DEFAULT_HEALTH_LIBRARY_LANGUAGE,
+    description: 'Language the post is written in; readers can ask for the others (?lang=)',
+  })
+  @IsOptional()
+  @IsIn(HEALTH_LIBRARY_LANGUAGES)
+  language?: HealthLibraryLanguage;
 }
 
 /**
@@ -233,9 +267,47 @@ export class UpdateHealthLibraryPostDto {
   @IsOptional()
   @WhenToSeeDoctorRules()
   whenToSeeDoctor?: string | null;
+
+  @ApiPropertyOptional({ enum: HEALTH_LIBRARY_LANGUAGES })
+  @RejectNullWhenPresent()
+  @IsIn(HEALTH_LIBRARY_LANGUAGES)
+  language?: HealthLibraryLanguage;
+}
+
+const LangQuery = (): PropertyDecorator =>
+  applyDecorators(
+    ApiPropertyOptional({
+      enum: HEALTH_LIBRARY_LANGUAGES,
+      description:
+        'Reader language. Posts written in another language come back translated when a translation exists (translationStatus tells which).',
+    }),
+    IsOptional(),
+    IsIn(HEALTH_LIBRARY_LANGUAGES)
+  );
+
+/** `?lang=` on single-post reads. */
+export class HealthLibraryLanguageQueryDto {
+  @LangQuery()
+  lang?: HealthLibraryLanguage;
+}
+
+export class ListHealthLibraryCategoriesQueryDto {
+  @LangQuery()
+  lang?: HealthLibraryLanguage;
+
+  @ApiPropertyOptional({
+    enum: HEALTH_LIBRARY_TABS,
+    description: 'Count only posts of this tab (chips for one tab of the library)',
+  })
+  @IsOptional()
+  @IsIn(HEALTH_LIBRARY_TABS)
+  tab?: HealthLibraryTabValue;
 }
 
 export class ListHealthLibraryQueryDto {
+  @LangQuery()
+  lang?: HealthLibraryLanguage;
+
   @ApiPropertyOptional({ enum: HEALTH_LIBRARY_TABS })
   @IsOptional()
   @IsIn(HEALTH_LIBRARY_TABS)
@@ -282,6 +354,109 @@ export class ListHealthLibraryQueryDto {
   offset?: number;
 }
 
+/** Display name of a category per language; English falls back to `name`. */
+export class HealthLibraryCategoryNamesDto {
+  @ApiPropertyOptional({ example: 'Eyes' })
+  @IsOptional()
+  @CategoryRules()
+  en?: string;
+
+  @ApiPropertyOptional({ example: 'आँखें' })
+  @IsOptional()
+  @CategoryRules()
+  hi?: string;
+
+  @ApiPropertyOptional({ example: 'डोळे' })
+  @IsOptional()
+  @CategoryRules()
+  mr?: string;
+}
+
+export class CreateHealthLibraryCategoryDto {
+  @ApiProperty({
+    example: 'Eyes',
+    description: 'Category name stored on posts (HealthLibraryPost.category); unique per clinic',
+  })
+  @CategoryRules()
+  name!: string;
+
+  @ApiPropertyOptional({
+    type: HealthLibraryCategoryNamesDto,
+    description: 'Names in other languages. Missing ones are machine-translated when possible.',
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => HealthLibraryCategoryNamesDto)
+  names?: HealthLibraryCategoryNamesDto;
+
+  @ApiPropertyOptional({ example: 10, description: 'Lower comes first' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(MAX_CATEGORY_SORT_ORDER)
+  sortOrder?: number;
+}
+
+/** PATCH body: renaming also moves every post of the old name to the new one. */
+export class UpdateHealthLibraryCategoryDto {
+  @ApiPropertyOptional({ example: 'Eyes' })
+  @RejectNullWhenPresent()
+  @CategoryRules()
+  name?: string;
+
+  @ApiPropertyOptional({
+    type: HealthLibraryCategoryNamesDto,
+    description: 'Replaces the per-language names',
+  })
+  @RejectNullWhenPresent()
+  @ValidateNested()
+  @Type(() => HealthLibraryCategoryNamesDto)
+  names?: HealthLibraryCategoryNamesDto;
+
+  @ApiPropertyOptional({ example: 10 })
+  @RejectNullWhenPresent()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  @Max(MAX_CATEGORY_SORT_ORDER)
+  sortOrder?: number;
+}
+
+/** Staff correction of a post in one language (stored as a MANUAL translation). */
+export class UpsertHealthLibraryTranslationDto {
+  @ApiProperty({ example: 'डोळ्यांचा फ्लू - आयुर्वेद दृष्टिकोन' })
+  @TitleRules()
+  title!: string;
+
+  @ApiProperty()
+  @SummaryRules()
+  summary!: string;
+
+  @ApiProperty({ type: [HealthLibrarySectionDto] })
+  @IsArray()
+  @ArrayMaxSize(MAX_SECTIONS)
+  @ValidateNested({ each: true })
+  @Type(() => HealthLibrarySectionDto)
+  sections!: HealthLibrarySectionDto[];
+
+  @ApiPropertyOptional({ nullable: true })
+  @IsOptional()
+  @WhenToSeeDoctorRules()
+  whenToSeeDoctor?: string | null;
+}
+
+export class RefreshHealthLibraryTranslationsDto {
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Also replace staff (MANUAL) translations. By default only missing or outdated machine translations are redone.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  force?: boolean;
+}
+
 export interface HealthLibrarySectionResponse {
   heading: string;
   body: string;
@@ -302,6 +477,13 @@ export interface HealthLibraryPostResponse {
   videoDurationSeconds: number | null;
   sections: HealthLibrarySectionResponse[];
   whenToSeeDoctor: string | null;
+  /** Language of the returned title/summary/sections. */
+  language: HealthLibraryLanguage;
+  /** Language the post was written in. */
+  originalLanguage: HealthLibraryLanguage;
+  translationStatus: HealthLibraryTranslationStatus;
+  /** A staff translation made before the original was last edited (still returned). */
+  translationOutdated: boolean;
   viewCount: number;
   publishedAt: string | null;
   /** Only returned to author roles — omitted for PATIENT / read-only callers. */
@@ -315,4 +497,39 @@ export interface HealthLibraryPostResponse {
 export interface HealthLibraryListResponse {
   items: HealthLibraryPostResponse[];
   total: number;
+}
+
+export interface HealthLibraryCategoryResponse {
+  /** null for a category that posts use but nobody has added to the clinic's list yet. */
+  id: string | null;
+  name: string;
+  /** Name in the requested language (falls back to `name`). */
+  label: string;
+  names: Partial<Record<HealthLibraryLanguage, string>>;
+  sortOrder: number;
+  /** Posts in this category the caller can see (published only, for patients). */
+  postCount: number;
+}
+
+export interface HealthLibraryCategoryListResponse {
+  items: HealthLibraryCategoryResponse[];
+}
+
+export interface HealthLibraryTranslationResponse {
+  language: HealthLibraryLanguage;
+  title: string;
+  summary: string;
+  sections: HealthLibrarySectionResponse[];
+  whenToSeeDoctor: string | null;
+  source: HealthLibraryTranslationSource;
+  /** Made from an older version of the original. */
+  outdated: boolean;
+  updatedAt: string;
+}
+
+export interface HealthLibraryTranslationListResponse {
+  originalLanguage: HealthLibraryLanguage;
+  /** False when no translation provider is configured (GOOGLE_TRANSLATE_API_KEY). */
+  machineTranslationEnabled: boolean;
+  items: HealthLibraryTranslationResponse[];
 }

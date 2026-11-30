@@ -3790,6 +3790,9 @@ model HealthLibraryPost {
   videoDurationSeconds Int?
   sections             Json?
   whenToSeeDoctor      String?
+  // Language the post was written in (ISO 639-1: en | hi | mr). Readers asking for another
+  // language get a HealthLibraryPostTranslation of it.
+  language             String                 @default("en")
   viewCount            Int                    @default(0)
   publishedAt          DateTime?
   createdAt            DateTime               @default(now())
@@ -3802,6 +3805,48 @@ model HealthLibraryPost {
   @@index([clinicId, status, publishedAt])
   @@index([authorId])
   @@map("health_library_posts")
+}
+
+// A Health Library post in another language than the one it was written in. MACHINE rows come
+// from Google Translate; MANUAL rows are a staff correction and are never overwritten by a
+// machine translation. `sourceHash` is the hash of the original content the row was made from:
+// when the post is edited the hash changes and the row is stale until it is translated again.
+// Plain string FK (no @relation), like CarePlan.
+model HealthLibraryPostTranslation {
+  id              String   @id @default(uuid())
+  postId          String
+  clinicId        String
+  language        String
+  title           String
+  summary         String
+  sections        Json?
+  whenToSeeDoctor String?
+  // MACHINE | MANUAL
+  source          String   @default("MACHINE")
+  sourceHash      String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([postId, language])
+  @@index([clinicId, language])
+  @@map("health_library_post_translations")
+}
+
+// Clinic-managed Health Library categories (treatment types such as Eyes, Knees & Legs,
+// Pregnancy, Autism, Ayurveda). Posts keep the category `name` in HealthLibraryPost.category;
+// `names` holds the display name per language ({"hi": "...", "mr": "..."}).
+model HealthLibraryCategory {
+  id        String   @id @default(uuid())
+  clinicId  String
+  name      String
+  names     Json?
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([clinicId, name])
+  @@index([clinicId, sortOrder])
+  @@map("health_library_categories")
 }
 
 // EHR workspace care plan: one living plan per patient per clinic (Patient.id).

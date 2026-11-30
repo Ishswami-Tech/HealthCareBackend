@@ -33,6 +33,11 @@
  * on replacement and on soft delete. Replacement is a compare-and-set on the
  * previous `coverImageKey` (bounded retries), so concurrent uploads can never
  * orphan an object or delete one the row still references.
+ *
+ * Languages: every post records the language it is written in. Reads may ask for
+ * another one (`lang`) and get the post's translation from
+ * HealthLibraryTranslationService (or the original marked PENDING while one is
+ * made). Publishing a post, or editing a published one, starts its translations.
  */
 
 import {
@@ -50,8 +55,10 @@ import { AssetType, StaticAssetService } from '@infrastructure/storage/static-as
 import { LogLevel, LogType } from '@core/types';
 import type { AuditInfo, PrismaTransactionClient } from '@core/types/database.types';
 import type { PrismaDelegateArgs } from '@core/types/prisma.types';
+import { DEFAULT_HEALTH_LIBRARY_LANGUAGE } from '@dtos/health-library.dto';
 import type {
   CreateHealthLibraryPostDto,
+  HealthLibraryLanguage,
   HealthLibraryListResponse,
   HealthLibraryPostResponse,
   HealthLibraryStatusValue,
@@ -66,6 +73,7 @@ import {
 } from '@services/health-library/health-library-content.util';
 import type { PublishableContent } from '@services/health-library/health-library-content.util';
 import { toHealthLibraryResponse } from '@services/health-library/health-library.mapper';
+import { HealthLibraryTranslationService } from '@services/health-library/health-library-translation.service';
 import type { MulterFile } from '@services/patient-visits/utils/fastify-file.decorator';
 import {
   isAbsoluteHttpsUrl,
@@ -112,7 +120,8 @@ export class HealthLibraryService {
     private readonly loggingService: LoggingService,
     private readonly eventService: EventService,
     private readonly staticAssetService: StaticAssetService,
-    private readonly cacheService: CacheService
+    private readonly cacheService: CacheService,
+    private readonly translationService: HealthLibraryTranslationService
   ) {}
 
   async create(
@@ -144,6 +153,7 @@ export class HealthLibraryService {
             videoDurationSeconds: dto.videoDurationSeconds ?? null,
             sections: toSectionData(sections),
             whenToSeeDoctor: dto.whenToSeeDoctor?.trim() || null,
+            language: dto.language ?? DEFAULT_HEALTH_LIBRARY_LANGUAGE,
           } as PrismaDelegateArgs,
           include: { author: { select: AUTHOR_SELECT } },
         } as PrismaDelegateArgs),
@@ -213,7 +223,10 @@ export class HealthLibraryService {
     });
 
     return {
-      items: result.rows.map(row => toHealthLibraryResponse(row, canSeeUnpublished)),
+      items: await this.translationService.localize(
+        result.rows.map(row => toHealthLibraryResponse(row, canSeeUnpublished)),
+        query.lang
+      ),
       total: result.total,
     };
   }
@@ -226,12 +239,17 @@ export class HealthLibraryService {
     id: string,
     clinicId: string,
     canSeeUnpublished: boolean,
-    actor: HealthLibraryActor
+    actor: HealthLibraryActor,
+    lang?: HealthLibraryLanguage
   ): Promise<HealthLibraryPostResponse> {
     const row = await this.findVisibleRow(id, clinicId, canSeeUnpublished);
     const shouldCountView = !canSeeUnpublished && row.status === 'PUBLISHED';
     const viewed = shouldCountView ? await this.recordView(row, clinicId, actor) : row;
-    return toHealthLibraryResponse(viewed, canSeeUnpublished);
+    const [localized] = await this.translationService.localize(
+      [toHealthLibraryResponse(viewed, canSeeUnpublished)],
+      lang
+    );
+    return localized ?? toHealthLibraryResponse(viewed, canSeeUnpublished);
   }
 
   async update(
@@ -269,6 +287,7 @@ export class HealthLibraryService {
       ...(dto.whenToSeeDoctor !== undefined && {
         whenToSeeDoctor: dto.whenToSeeDoctor?.trim() || null,
       }),
+      ...(dto.language !== undefined && { language: dto.language }),
     } as PrismaDelegateArgs;
 
     if (Object.keys(data).length === 0) {
@@ -283,7 +302,12 @@ export class HealthLibraryService {
     );
 
     await this.eventService.emit('health-library.updated', { postId: id, clinicId });
-    return toHealthLibraryResponse(this.requireRow(row, id), true);
+    const updated = this.requireRow(row, id);
+    if (updated.status === 'PUBLISHED') {
+      // Redo the translations the edit made outdated (a no-op when nothing translated changed).
+      this.translationService.schedule(id, clinicId);
+    }
+    return toHealthLibraryResponse(updated, true);
   }
 
   async publish(
@@ -302,6 +326,7 @@ export class HealthLibraryService {
     });
     // Only the winning call reaches this point: a losing compare-and-set throws 409.
     await this.eventService.emit('health-library.published', { postId: id, clinicId });
+    this.translationService.schedule(id, clinicId);
     return response;
   }
 

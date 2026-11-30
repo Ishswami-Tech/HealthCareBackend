@@ -2,7 +2,11 @@
  * Maps a persisted Health Library row to its public response shape.
  */
 
-import type { HealthLibraryPostResponse } from '@dtos/health-library.dto';
+import {
+  DEFAULT_HEALTH_LIBRARY_LANGUAGE,
+  HEALTH_LIBRARY_LANGUAGES,
+} from '@dtos/health-library.dto';
+import type { HealthLibraryLanguage, HealthLibraryPostResponse } from '@dtos/health-library.dto';
 import type { HealthLibraryPostRow } from '@services/health-library/health-library.types';
 
 export function toHealthLibraryResponse(
@@ -28,6 +32,10 @@ export function toHealthLibraryResponse(
     videoDurationSeconds: row.videoDurationSeconds ?? null,
     sections: Array.isArray(row.sections) ? row.sections : [],
     whenToSeeDoctor: row.whenToSeeDoctor ?? null,
+    language: toHealthLibraryLanguage(row.language),
+    originalLanguage: toHealthLibraryLanguage(row.language),
+    translationStatus: 'ORIGINAL',
+    translationOutdated: false,
     viewCount: row.viewCount,
     publishedAt: row.publishedAt ? new Date(row.publishedAt).toISOString() : null,
     // Staff-only: patients never learn which user authored a post.
@@ -37,4 +45,11 @@ export function toHealthLibraryResponse(
     createdAt: new Date(row.createdAt).toISOString(),
     updatedAt: new Date(row.updatedAt).toISOString(),
   };
+}
+
+/** A stored language code as a supported language (anything unknown reads as the default). */
+export function toHealthLibraryLanguage(value: string | null | undefined): HealthLibraryLanguage {
+  return (HEALTH_LIBRARY_LANGUAGES as readonly string[]).includes(value ?? '')
+    ? (value as HealthLibraryLanguage)
+    : DEFAULT_HEALTH_LIBRARY_LANGUAGE;
 }
