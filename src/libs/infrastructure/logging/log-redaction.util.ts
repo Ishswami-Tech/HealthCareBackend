@@ -5,7 +5,11 @@
  * - Phone numbers keep their country code and last 4 digits: `+919876543210` -> `+91******3210`.
  * - Emails keep the first character of the local part and the domain: `asha@x.com` -> `a***@x.com`.
  * - Secrets (OTP, password, token, authorization, cookie, api key, ...) are replaced entirely,
- *   matched by metadata KEY name, and inside free text as `otp=123456` / `token: abc` pairs.
+ *   matched by metadata KEY name (exact names, plus any key containing secret / salt / password /
+ *   token / apikey / privatekey / signingkey / merchantkey), and inside free text as
+ *   `otp=123456` / `token: abc` pairs.
+ * - A `credentials` object (payment-gateway / provider credentials) is replaced as a whole, at
+ *   any depth, so gateway secrets never reach a log whatever their field names are.
  *
  * Pure and dependency-free so it can be unit tested and reused (e.g. by Sentry beforeSend).
  */
@@ -40,6 +44,19 @@ const SECRET_KEY_NAMES: ReadonlySet<string> = new Set([
   'cardnumber',
   'cvv',
 ]);
+
+/**
+ * Key fragments that mark a secret anywhere in a key name (normalized: lowercase, `_`/`-`
+ * removed), e.g. `keySecret`, `webhookSecret`, `cashfreeSecretKey`, `phonepeSalt`,
+ * `merchantSalt`, `merchantKey`, `signingKey`, `x_api_key`, `resetPasswordToken`.
+ */
+const SECRET_KEY_PATTERN = /secret|salt|password|token|apikey|privatekey|signingkey|merchantkey/;
+
+/**
+ * Keys whose whole subtree is a secret bag (payment-gateway / provider credentials): every value
+ * under them, at any depth, is replaced, whatever its individual key is named.
+ */
+const SECRET_SUBTREE_KEY_NAMES: ReadonlySet<string> = new Set(['credentials', 'credential']);
 
 /** Keys whose value is a phone number / email even when it does not look like one. */
 const PHONE_KEY_NAMES: ReadonlySet<string> = new Set([
@@ -101,10 +118,18 @@ export function redactText(text: string): string {
     .replace(PHONE_PATTERN, (match: string) => maskPhone(match));
 }
 
+function isEmptyValue(value: unknown): boolean {
+  return value === undefined || value === null || value === '';
+}
+
 function redactByKey(key: string, value: unknown): unknown {
   const normalized = normalizeKey(key);
-  if (SECRET_KEY_NAMES.has(normalized)) {
-    return value === undefined || value === null || value === '' ? value : REDACTED;
+  if (SECRET_SUBTREE_KEY_NAMES.has(normalized) || SECRET_KEY_NAMES.has(normalized)) {
+    return isEmptyValue(value) ? value : REDACTED;
+  }
+  // Booleans under a secret-looking name are flags (`hasSecret`, `passwordSet`), not secrets.
+  if (SECRET_KEY_PATTERN.test(normalized) && typeof value !== 'boolean') {
+    return isEmptyValue(value) ? value : REDACTED;
   }
   if (typeof value === 'string') {
     if (PHONE_KEY_NAMES.has(normalized) && /\d{6,}/.test(value.replace(/[\s-]/g, ''))) {

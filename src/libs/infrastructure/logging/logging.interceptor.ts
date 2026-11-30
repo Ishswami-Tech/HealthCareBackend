@@ -5,6 +5,7 @@ import { tap } from 'rxjs/operators';
 
 // Internal imports - Infrastructure
 import { LoggingService } from '@logging';
+import { redactLogMetadata } from '@infrastructure/logging/log-redaction.util';
 
 // Internal imports - Types
 import { LogType, LogLevel } from '@core/types';
@@ -195,7 +196,9 @@ export class LoggingInterceptor implements NestInterceptor {
       }
     });
 
-    return sanitized;
+    // Nested secrets (e.g. payment-gateway `credentials`, `keySecret`, `merchantSalt`) are masked
+    // by the central redactor at any depth - not only the top-level names above.
+    return redactLogMetadata(sanitized);
   }
 
   private summarizeResponse(responseBody: unknown): unknown {

@@ -92,5 +92,84 @@ describe('log redaction', () => {
       const output = redactLogMetadata({ error: new Error('no user for asha@x.com') });
       expect(output['error']).toEqual({ name: 'Error', message: 'no user for a***@x.com' });
     });
+
+    it('replaces a nested payment-gateway credentials object as a whole, at any depth', () => {
+      // The shape LoggingInterceptor logs for PUT /payments/config/:clinicId.
+      const input = {
+        method: 'PUT',
+        body: {
+          primary: {
+            provider: 'razorpay',
+            enabled: true,
+            credentials: { keyId: 'rzp_live_x', keySecret: 's3cr3t', environment: 'production' },
+          },
+          fallback: [
+            { provider: 'cashfree', credentials: { appId: 'app', cashfreeSecretKey: 'cf-s' } },
+          ],
+        },
+      };
+
+      const output = JSON.stringify(redactLogMetadata(input));
+
+      for (const secret of ['rzp_live_x', 's3cr3t', 'cf-s']) {
+        expect(output).not.toContain(secret);
+      }
+      expect(redactLogMetadata(input)).toEqual({
+        method: 'PUT',
+        body: {
+          primary: { provider: 'razorpay', enabled: true, credentials: REDACTED },
+          fallback: [{ provider: 'cashfree', credentials: REDACTED }],
+        },
+      });
+    });
+
+    it('redacts gateway secret key names wherever they appear', () => {
+      const keys = [
+        'keySecret',
+        'webhookSecret',
+        'cashfreeSecretKey',
+        'phonepeClientSecret',
+        'phonepeSalt',
+        'merchantSalt',
+        'merchantKey',
+        'signingKey',
+        'x_api_key',
+        'stripePrivateKey',
+        'resetPasswordToken',
+        'zohoAccessToken',
+      ];
+      const nested = Object.fromEntries(keys.map(key => [key, `value-of-${key}`]));
+
+      const output = redactLogMetadata({ provider: 'payu', config: { settings: nested } });
+
+      expect((output['config'] as { settings: Record<string, unknown> }).settings).toEqual(
+        Object.fromEntries(keys.map(key => [key, REDACTED]))
+      );
+      expect(output['provider']).toBe('payu');
+    });
+
+    it('keeps boolean flags and non-secret neighbours readable', () => {
+      expect(
+        redactLogMetadata({
+          hasCredentials: true,
+          hasSecret: false,
+          keyId: 'rzp_test_public',
+          environment: 'sandbox',
+          provider: 'razorpay',
+          merchantId: 'PAYTM_MID',
+          industryType: 'Hospital',
+          industryTypeId: 'Hospital',
+        })
+      ).toEqual({
+        hasCredentials: true,
+        hasSecret: false,
+        keyId: 'rzp_test_public',
+        environment: 'sandbox',
+        provider: 'razorpay',
+        merchantId: 'PAYTM_MID',
+        industryType: 'Hospital',
+        industryTypeId: 'Hospital',
+      });
+    });
   });
 });
