@@ -51,7 +51,12 @@ interface ApiPlaylistsPage {
 interface ApiPlaylistItemsPage {
   nextPageToken?: string;
   items?: Array<{
-    snippet?: { title?: string; thumbnails?: ApiThumbnails; resourceId?: { videoId?: string } };
+    snippet?: {
+      title?: string;
+      description?: string;
+      thumbnails?: ApiThumbnails;
+      resourceId?: { videoId?: string };
+    };
     contentDetails?: { videoId?: string; videoPublishedAt?: string };
   }>;
 }
@@ -60,8 +65,23 @@ interface FeedEntry {
   'yt:videoId'?: string;
   title?: string | number;
   published?: string;
-  'media:group'?: { 'media:thumbnail'?: { url?: string } };
+  'media:group'?: {
+    'media:thumbnail'?: { url?: string };
+    'media:description'?: string | number;
+    'media:community'?: { 'media:statistics'?: { views?: string | number } };
+  };
 }
+
+interface ApiVideosPage {
+  items?: Array<{
+    id?: string;
+    contentDetails?: { duration?: string };
+    statistics?: { viewCount?: string };
+  }>;
+}
+
+/** Longest description kept per video (the screen shows it under the player). */
+export const MAX_DESCRIPTION_CHARS = 1500;
 
 interface FeedDocument {
   feed?: { title?: string | number; entry?: FeedEntry | FeedEntry[] };
@@ -85,6 +105,9 @@ export function toVideo(
     title?: string | undefined;
     publishedAt?: string | undefined;
     thumbnailUrl?: string | null | undefined;
+    viewCount?: string | number | undefined;
+    durationSeconds?: number | null | undefined;
+    description?: string | undefined;
   }
 ): DoctorTalksVideoResponse | null {
   const id = (raw.id ?? '').trim();
@@ -96,7 +119,36 @@ export function toVideo(
     publishedAt: isoOrNull(raw.publishedAt),
     thumbnailUrl: raw.thumbnailUrl ?? videoThumbnailUrl(id),
     url: videoUrl(id, playlistId),
+    viewCount: toCount(raw.viewCount),
+    durationSeconds:
+      typeof raw.durationSeconds === 'number' && raw.durationSeconds > 0
+        ? raw.durationSeconds
+        : null,
+    description: shortenDescription(raw.description),
   };
+}
+
+function toCount(value: string | number | undefined): number | null {
+  if (value === undefined || value === '') return null;
+  const count = Number(value);
+  return Number.isFinite(count) && count >= 0 ? Math.floor(count) : null;
+}
+
+function shortenDescription(value: string | undefined): string {
+  const text = (value ?? '').trim();
+  return text.length > MAX_DESCRIPTION_CHARS
+    ? `${text.slice(0, MAX_DESCRIPTION_CHARS).trimEnd()}…`
+    : text;
+}
+
+/** ISO 8601 duration ("PT1H2M3S") in seconds, or null. */
+export function parseIsoDuration(value: string | undefined): number | null {
+  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(value ?? '');
+  if (!match) return null;
+  const [, d, h, m, s] = match;
+  const total =
+    Number(d ?? 0) * 86400 + Number(h ?? 0) * 3600 + Number(m ?? 0) * 60 + Number(s ?? 0);
+  return total > 0 ? total : null;
 }
 
 /** Parses a YouTube playlist Atom feed into a playlist (null when it has no title). */
@@ -117,6 +169,8 @@ export function parsePlaylistFeed(
         title: String(entry.title ?? ''),
         publishedAt: entry.published,
         thumbnailUrl: entry['media:group']?.['media:thumbnail']?.url ?? null,
+        viewCount: entry['media:group']?.['media:community']?.['media:statistics']?.views,
+        description: String(entry['media:group']?.['media:description'] ?? ''),
       })
     )
     .filter((video): video is DoctorTalksVideoResponse => video !== null);
@@ -207,13 +261,37 @@ export class YouTubeClient {
           title: item.snippet?.title,
           publishedAt: item.contentDetails?.videoPublishedAt,
           thumbnailUrl: pickThumbnail(item.snippet?.thumbnails),
+          description: item.snippet?.description,
         });
         if (video) videos.push(video);
       }
       pageToken = data.nextPageToken;
       if (!pageToken) break;
     }
-    return videos;
+    return this.withVideoDetails(videos);
+  }
+
+  /** Length and view count for the videos (videos.list, 50 ids per request). */
+  private async withVideoDetails(
+    videos: DoctorTalksVideoResponse[]
+  ): Promise<DoctorTalksVideoResponse[]> {
+    const details = new Map<string, { durationSeconds: number | null; viewCount: number | null }>();
+    for (let i = 0; i < videos.length; i += 50) {
+      const ids = videos.slice(i, i + 50).map(video => video.id);
+      const data = await this.apiGet<ApiVideosPage>('videos', {
+        part: 'contentDetails,statistics',
+        id: ids.join(','),
+        maxResults: '50',
+      });
+      for (const item of data.items ?? []) {
+        if (!item.id) continue;
+        details.set(item.id, {
+          durationSeconds: parseIsoDuration(item.contentDetails?.duration),
+          viewCount: toCount(item.statistics?.viewCount),
+        });
+      }
+    }
+    return videos.map(video => ({ ...video, ...(details.get(video.id) ?? {}) }));
   }
 
   private async apiGet<T>(path: string, params: Record<string, string>): Promise<T> {

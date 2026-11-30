@@ -12,7 +12,9 @@ import {
 import { DoctorTalksService } from '@services/health-library/doctor-talks.service';
 import {
   FEED_MAX_ENTRIES,
+  MAX_DESCRIPTION_CHARS,
   YouTubeClient,
+  parseIsoDuration,
   parsePlaylistFeed,
   toVideo,
 } from '@services/health-library/youtube.client';
@@ -24,6 +26,10 @@ const entry = (id: string, title: string): string => `
   <published>2026-09-11T10:52:35+00:00</published>
   <media:group>
    <media:thumbnail url="https://i2.ytimg.com/vi/${id}/hqdefault.jpg" width="480" height="360"/>
+   <media:description>About ${title}</media:description>
+   <media:community>
+    <media:statistics views="1270"/>
+   </media:community>
   </media:group>
  </entry>`;
 
@@ -65,6 +71,9 @@ describe('parsePlaylistFeed', () => {
         publishedAt: '2026-09-11T10:52:35.000Z',
         thumbnailUrl: 'https://i2.ytimg.com/vi/M572LkDXlwM/hqdefault.jpg',
         url: 'https://www.youtube.com/watch?v=M572LkDXlwM&list=PLcGJewIQZGl4',
+        viewCount: 1270,
+        durationSeconds: null,
+        description: 'About भविष्यात काय करतील आपले पोर',
       },
     ]);
   });
@@ -96,6 +105,24 @@ describe('parsePlaylistFeed', () => {
 describe('YouTubeClient (API key)', () => {
   it('lists every playlist of the channel and every video, key in a header', async () => {
     const get = jest.fn((url: string, options: { params: Record<string, string> }) => {
+      if (url.endsWith('/videos')) {
+        return Promise.resolve({
+          data: {
+            items: [
+              {
+                id: 'vid00000001',
+                contentDetails: { duration: 'PT12M34S' },
+                statistics: { viewCount: '980' },
+              },
+              {
+                id: 'vid00000002',
+                contentDetails: { duration: 'PT1H2S' },
+                statistics: { viewCount: '5' },
+              },
+            ],
+          },
+        });
+      }
       if (url.endsWith('/playlists')) {
         return Promise.resolve({
           data: { items: [{ id: 'PLone', snippet: { title: 'One' } }] },
@@ -123,6 +150,10 @@ describe('YouTubeClient (API key)', () => {
     const playlists = await client.channelPlaylistsFromApi('UCchannel');
     expect(playlists).toHaveLength(1);
     expect(playlists[0]?.videos.map(video => video.title)).toEqual(['First', 'Second']);
+    expect(playlists[0]?.videos.map(video => [video.durationSeconds, video.viewCount])).toEqual([
+      [754, 980],
+      [3602, 5],
+    ]);
     expect(playlists[0]?.complete).toBe(true);
     for (const call of get.mock.calls) {
       const [url, options] = call as unknown as [string, { headers: Record<string, string> }];
@@ -145,6 +176,9 @@ describe('DoctorTalksService', () => {
       publishedAt: null,
       thumbnailUrl: 't',
       url: 'u',
+      viewCount: null,
+      durationSeconds: null,
+      description: '',
     })),
   });
 
@@ -204,7 +238,28 @@ describe('DoctorTalksService', () => {
     await expect(service.get()).rejects.toMatchObject({ statusCode: 503 });
 
     const lastGood = { channel: {}, playlists: [], source: 'youtube-feed', fetchedAt: 'x' };
-    store.set('health-library:doctor-talks:v1:last-good', lastGood);
+    store.set('health-library:doctor-talks:v2:last-good', lastGood);
     await expect(service.get()).resolves.toBe(lastGood);
+  });
+});
+
+describe('video details', () => {
+  it('reads ISO 8601 lengths', () => {
+    expect(parseIsoDuration('PT12M34S')).toBe(754);
+    expect(parseIsoDuration('PT1H')).toBe(3600);
+    expect(parseIsoDuration('P1DT1S')).toBe(86401);
+    expect(parseIsoDuration('PT0S')).toBeNull();
+    expect(parseIsoDuration('nonsense')).toBeNull();
+  });
+
+  it('shortens a long description and ignores a bad view count', () => {
+    const video = toVideo('PLx', {
+      id: 'ddddddddddd',
+      title: 'T',
+      description: 'x'.repeat(MAX_DESCRIPTION_CHARS + 50),
+      viewCount: 'lots',
+    });
+    expect(video?.description.length).toBe(MAX_DESCRIPTION_CHARS + 1);
+    expect(video?.viewCount).toBeNull();
   });
 });

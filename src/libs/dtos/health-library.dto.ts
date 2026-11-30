@@ -524,6 +524,12 @@ export interface DoctorTalksVideoResponse {
   thumbnailUrl: string;
   /** Opens the video in YouTube, inside its playlist. */
   url: string;
+  /** YouTube view count, when known. */
+  viewCount: number | null;
+  /** Length in seconds (YouTube Data API only; null from the public feeds). */
+  durationSeconds: number | null;
+  /** The video's description (shortened), '' when none. */
+  description: string;
 }
 
 export interface DoctorTalksPlaylistResponse {

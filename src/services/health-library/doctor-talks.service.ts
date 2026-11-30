@@ -27,8 +27,8 @@ import {
 } from '@services/health-library/doctor-talks.config';
 
 const SERVICE_NAME = 'DoctorTalksService';
-const CACHE_KEY = 'health-library:doctor-talks:v1';
-const STALE_CACHE_KEY = 'health-library:doctor-talks:v1:last-good';
+const CACHE_KEY = 'health-library:doctor-talks:v2';
+const STALE_CACHE_KEY = 'health-library:doctor-talks:v2:last-good';
 /** New videos show up within this time. */
 export const CACHE_TTL_SECONDS = 6 * 60 * 60;
 /** How long the last good result is served when YouTube cannot be reached. */
