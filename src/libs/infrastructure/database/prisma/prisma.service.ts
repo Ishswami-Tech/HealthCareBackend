@@ -22,6 +22,7 @@ import {
   runInTransactionScope,
   type QueryTrackingDmmf,
 } from '@infrastructure/database/internal/query-dependency-tracker';
+import { relationLoadStrategyExtension } from '@infrastructure/database/internal/relation-load-strategy.extension';
 import {
   PrimaryFollowingClient,
   startPrimaryTracking,
@@ -871,6 +872,18 @@ export class PrismaService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  /**
+   * Keeps `relationLoadStrategy: 'query'` the default in every environment now that the
+   * `relationJoins` preview feature is enabled (which would otherwise make `join` the default for
+   * every query); only reads that pass `join` explicitly change (relation-load-strategy.extension.ts).
+   */
+  private static withDefaultRelationLoadStrategy(client: PrismaClient): PrismaClient {
+    return PrismaService.extendPrismaClient(
+      client,
+      relationLoadStrategyExtension as unknown as PrismaExtendArgs
+    );
+  }
+
   private static extendPrismaClient(
     client: PrismaClient,
     extendArgs: PrismaExtendArgs
@@ -1222,6 +1235,7 @@ export class PrismaService implements OnModuleInit, OnModuleDestroy {
     const PrismaClientConstructor = PrismaService.loadPrismaClientSync();
     let client = new PrismaClientConstructor(constructorArgs) as unknown as PrismaClient;
     client = PrismaService.withQueryTracking(client);
+    client = PrismaService.withDefaultRelationLoadStrategy(client);
     const isProductionEnv = isProduction();
     if (isProductionEnv) {
       const productionExtendArgs = (this as unknown as { _productionExtendArgs?: PrismaExtendArgs })
@@ -1685,6 +1699,7 @@ export class PrismaService implements OnModuleInit, OnModuleDestroy {
           // Create PrismaClient instance
           let client = new PrismaClientConstructor(constructorArgs) as unknown as PrismaClient;
           client = PrismaService.withQueryTracking(client);
+          client = PrismaService.withDefaultRelationLoadStrategy(client);
 
           // Apply production optimizations if needed
           const isProductionEnv = isProduction();
