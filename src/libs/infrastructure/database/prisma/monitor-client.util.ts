@@ -57,54 +57,88 @@ export async function queryMonitor<T extends QueryResultRow = MonitorNodeRow>(
 }
 
 /**
- * One open monitor connection per URI, for callers that ask every few seconds (the primary
- * tracker). Opening a fresh TLS + SCRAM connection costs several round trips: ~0.8 s of a 2 s
- * budget from India to a monitor in Europe, every 3 s from every container, so any lost packet
- * timed the check out. A reused connection answers in one round trip.
+ * Open monitor connections, one per (session, URI), for callers that ask often. Opening a fresh
+ * TLS + SCRAM connection costs several round trips: ~0.8 s of a 2 s budget from India to a monitor
+ * in Europe, every 3 s from every container, so any lost packet timed the check out. A reused
+ * connection answers in one round trip.
+ *
+ * Each caller gets its own session so that one cannot slow down or drop the other's connection:
+ * the primary tracker (failover handling, every 3 s) never waits behind or loses its connection
+ * because of a dashboard topology read.
  *
  * Any failure (connect, query, timeout, or the socket dying while idle) drops the connection, and
  * the next call opens a new one; the failure itself still reaches the caller.
  */
 const monitorSessions = new Map<string, Client>();
 
-function dropMonitorSession(monitorUri: string, client: Client): void {
-  if (monitorSessions.get(monitorUri) === client) monitorSessions.delete(monitorUri);
+/** Who holds a reused monitor connection (see above). */
+export type MonitorSessionName = 'primary-tracker' | 'cluster-topology';
+
+function dropMonitorSession(sessionKey: string, client: Client): void {
+  if (monitorSessions.get(sessionKey) === client) monitorSessions.delete(sessionKey);
   client.end().catch(() => undefined);
 }
 
-export async function queryMonitorReusingConnection<T extends QueryResultRow = MonitorNodeRow>(
+/**
+ * Per-session queue: a session is ONE pg Client, which must never run two queries at once (pg
+ * queues them with a DeprecationWarning today and pg@9 rejects them). Concurrent calls of the
+ * same session (two dashboard requests, say) are therefore chained.
+ */
+const monitorQueues = new Map<string, Promise<void>>();
+
+export function queryMonitorReusingConnection<T extends QueryResultRow = MonitorNodeRow>(
+  monitorUri: string,
+  sql: string,
+  session: MonitorSessionName = 'primary-tracker'
+): Promise<T[]> {
+  const sessionKey = `${session}|${monitorUri}`;
+  const previous = monitorQueues.get(sessionKey) ?? Promise.resolve();
+  const run = previous.then(() => queryOnMonitorSession<T>(sessionKey, monitorUri, sql));
+  const settled = run.then(
+    () => undefined,
+    () => undefined
+  );
+  monitorQueues.set(sessionKey, settled);
+  void settled.then(() => {
+    if (monitorQueues.get(sessionKey) === settled) monitorQueues.delete(sessionKey);
+  });
+  return run;
+}
+
+async function queryOnMonitorSession<T extends QueryResultRow>(
+  sessionKey: string,
   monitorUri: string,
   sql: string
 ): Promise<T[]> {
-  let client = monitorSessions.get(monitorUri);
+  let client = monitorSessions.get(sessionKey);
   if (!client) {
     const fresh = newMonitorClient(monitorUri);
     // An idle connection that dies emits 'error'; unhandled, it would crash the process.
-    fresh.on('error', () => dropMonitorSession(monitorUri, fresh));
+    fresh.on('error', () => dropMonitorSession(sessionKey, fresh));
     fresh.on('end', () => {
-      if (monitorSessions.get(monitorUri) === fresh) monitorSessions.delete(monitorUri);
+      if (monitorSessions.get(sessionKey) === fresh) monitorSessions.delete(sessionKey);
     });
     try {
       await fresh.connect();
     } catch (error) {
-      dropMonitorSession(monitorUri, fresh);
+      dropMonitorSession(sessionKey, fresh);
       throw error;
     }
-    monitorSessions.set(monitorUri, fresh);
+    monitorSessions.set(sessionKey, fresh);
     client = fresh;
   }
   try {
     const result = await client.query<T>(sql);
     return result.rows;
   } catch (error) {
-    dropMonitorSession(monitorUri, client);
+    dropMonitorSession(sessionKey, client);
     throw error;
   }
 }
 
 /** Closes every reused monitor connection (tracking stopped, or tests). */
 export function closeMonitorSessions(): void {
-  for (const [uri, client] of monitorSessions) dropMonitorSession(uri, client);
+  for (const [sessionKey, client] of monitorSessions) dropMonitorSession(sessionKey, client);
 }
 
 /**

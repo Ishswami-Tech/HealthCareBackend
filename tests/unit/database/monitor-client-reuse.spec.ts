@@ -101,3 +101,73 @@ describe('queryMonitorReusingConnection', () => {
     expect(FakeClient.instances).toHaveLength(2);
   });
 });
+
+describe('queryMonitorReusingConnection: one query at a time per connection', () => {
+  it('never sends a second query while one is running (the tracker and the dashboard share it)', async () => {
+    await queryMonitorReusingConnection(MONITOR, SQL);
+    const client = FakeClient.instances[0]!;
+    let running = 0;
+    let maxRunning = 0;
+    client.query.mockImplementation(async () => {
+      running += 1;
+      maxRunning = Math.max(maxRunning, running);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      running -= 1;
+      return { rows: [{ nodehost: '10.201.0.5', nodeport: 6261 }] };
+    });
+
+    await Promise.all([
+      queryMonitorReusingConnection(MONITOR, SQL),
+      queryMonitorReusingConnection(MONITOR, 'SELECT 2'),
+      queryMonitorReusingConnection(MONITOR, 'SELECT 3'),
+    ]);
+
+    expect(maxRunning).toBe(1);
+    expect((client.query.mock.calls as unknown as Array<[string]>).map(call => call[0])).toEqual([
+      SQL,
+      SQL,
+      'SELECT 2',
+      'SELECT 3',
+    ]);
+  });
+
+  it('runs the next queued query after a failed one, on a new connection', async () => {
+    await queryMonitorReusingConnection(MONITOR, SQL);
+    FakeClient.instances[0]!.query.mockRejectedValueOnce(new Error('timeout expired'));
+
+    const results = await Promise.allSettled([
+      queryMonitorReusingConnection(MONITOR, SQL),
+      queryMonitorReusingConnection(MONITOR, SQL),
+    ]);
+
+    expect(results.map(result => result.status)).toEqual(['rejected', 'fulfilled']);
+    expect(FakeClient.instances).toHaveLength(2);
+  });
+});
+
+describe('queryMonitorReusingConnection: one session per caller', () => {
+  it('gives the dashboard topology read its own connection, apart from the primary tracker', async () => {
+    await queryMonitorReusingConnection(MONITOR, SQL);
+    await queryMonitorReusingConnection(MONITOR, SQL, 'cluster-topology');
+    await queryMonitorReusingConnection(MONITOR, SQL);
+    await queryMonitorReusingConnection(MONITOR, SQL, 'cluster-topology');
+
+    expect(FakeClient.instances).toHaveLength(2);
+    expect(FakeClient.instances.map(client => client.query.mock.calls.length)).toEqual([2, 2]);
+  });
+
+  it("a failed dashboard read does not drop the tracker's connection", async () => {
+    await queryMonitorReusingConnection(MONITOR, SQL);
+    await queryMonitorReusingConnection(MONITOR, SQL, 'cluster-topology');
+    const [tracker, topology] = FakeClient.instances;
+    topology!.query.mockRejectedValueOnce(new Error('timeout expired'));
+
+    await expect(queryMonitorReusingConnection(MONITOR, SQL, 'cluster-topology')).rejects.toThrow(
+      'timeout expired'
+    );
+    await queryMonitorReusingConnection(MONITOR, SQL);
+
+    expect(tracker!.end).not.toHaveBeenCalled();
+    expect(tracker!.query).toHaveBeenCalledTimes(2);
+  });
+});
