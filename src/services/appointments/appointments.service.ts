@@ -4309,50 +4309,16 @@ export class AppointmentsService {
       ...(_role === 'PATIENT' && patient?.id ? { patientId: patient.id } : {}),
     };
 
-    // Use CacheService as single source of truth - leverages all optimization layers:
-    // - Circuit breaker (built-in)
-    // - Metrics tracking (built-in)
-    // - Error handling with graceful degradation (built-in)
-    // - SWR support (built-in)
-    // - Health monitoring (built-in)
-    // - Key factory for proper key generation
-    const keyFactory = this.cacheService.getKeyFactory();
-    const filtersHash = JSON.stringify(filters);
-    // Key factory automatically adds 'healthcare' prefix, so we don't need to include it
-    const cacheKey = keyFactory.fromTemplate(
-      'clinic:{clinicId}:appointments:list:{userId}:{role}:{filters}:{page}:{limit}',
-      {
-        clinicId,
-        userId,
-        role: _role,
-        filters: filtersHash,
-        page: String(page),
-        limit: String(limit),
-      }
-    );
-
-    // PATIENT used to bypass this cache entirely (every my-appointments load hit
-    // Postgres uncached). That was because CacheService.invalidateAppointmentCache
-    // didn't bust `user:${patientId}` on status changes, so a completed/cancelled
-    // appointment could show stale here. That tag is now included (see
-    // cache.service.ts invalidateAppointmentCache), so the cache below — already
-    // keyed and tagged per-user — is safe for patients too.
-    return this.cacheService.cache(
-      cacheKey,
-      async () =>
-        this.attachLiveQueueState(
-          await this.coreAppointmentService.getAppointments(filters, context, page, limit),
-          clinicId
-        ),
-      {
-        ttl: 300, // 5 minutes - optimized for 10M+ users (balance freshness vs load)
-        tags: ['appointments', 'clinic_appointments', `clinic:${clinicId}`, `user:${userId}`],
-        priority: 'normal',
-        enableSwr: true, // Stale-while-revalidate for better performance
-        containsPHI: true,
-        compress: true, // Compress PHI data to reduce memory usage
-        clinicSpecific: true, // Healthcare-specific optimization
-      }
+    // Not cached here: both HTTP list routes (GET /appointments, GET /appointments/my-appointments)
+    // already cache their response in the controller (@Cache / @PatientCache with
+    // buildAppointmentListCacheKey), and a hit there skips this method entirely. A second cache
+    // of the same list here doubled the fill-lock, SETEX and tag-index work of every miss. The
+    // patient dashboard (PatientsService.getDashboardSummary), the other caller, caches its own
+    // summary. Invalidation is unchanged: appointment writes bust the controller entries through
+    // the `appointments` tag and the `appointments:list:*` patterns.
+    return this.attachLiveQueueState(
+      await this.coreAppointmentService.getAppointments(filters, context, page, limit),
+      clinicId
     );
   }
 

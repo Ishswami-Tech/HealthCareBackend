@@ -261,7 +261,7 @@ describe('AppointmentsService', () => {
       );
     });
 
-    it('lets staff filter by patient and caches the list under a clinic-scoped key', async () => {
+    it('lets staff filter by patient, scoped to the clinic, without a second cache layer', async () => {
       const { service, core, cache } = buildService();
 
       await service.getAppointments(
@@ -279,9 +279,9 @@ describe('AppointmentsService', () => {
         2,
         10
       );
-      const [key, , options] = cache.cache.mock.calls[0] as unknown as [string, unknown, Row];
-      expect(key).toContain(`clinic:${CLINIC}:appointments:list:user-admin`);
-      expect(options['tags']).toEqual(expect.arrayContaining([`clinic:${CLINIC}`]));
+      // The HTTP list routes cache the response in the controller (buildAppointmentListCacheKey);
+      // the service itself no longer caches the same list a second time.
+      expect(cache.cache).not.toHaveBeenCalled();
     });
   });
 

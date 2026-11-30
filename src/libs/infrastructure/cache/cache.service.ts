@@ -973,7 +973,7 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     clinicId?: string
   ): Promise<number> {
     // Tag sets are the hot path: every cached appointment read (HTTP lists / detail / upcoming,
-    // the service list `clinic:<id>:appointments:list:*`, the detail `appointment:<id>:detail`) is
+    // the detail `appointment:<id>:detail`) is
     // registered in the tag sets below, so SMEMBERS + DEL reaches it without a keyspace SCAN.
     // The glob deletes only remain as the fallback for a write that does not know its clinic.
     const patterns: string[] = [];
