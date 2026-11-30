@@ -187,6 +187,13 @@ export class FastifyFrameworkAdapter implements IFastifyFrameworkAdapter {
           bufferLogs: true,
           cors: false, // Will be configured separately via SecurityConfigService
           rawBody: true,
+          // One instance per module class. Nest 12's default ('reference') keys a module by the
+          // object it was imported through, so every `forwardRef(() => SomeModule)` wrapper
+          // registered another copy of that module: each process ran 3 LoggingService,
+          // 3 DatabaseService, 4 ConfigService and 2 EventService instances (an event emitted on
+          // one EventService never reached listeners registered on the other). 'deep-hash' (the
+          // pre-12 default) keys static modules by class; dynamic modules by class + metadata.
+          moduleIdGeneratorAlgorithm: 'deep-hash',
         }
       ),
       new Promise<never>((_, reject) =>
