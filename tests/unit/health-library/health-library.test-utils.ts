@@ -37,6 +37,7 @@ import { createPostStore } from './health-library.fake-store';
 import type { PostStore, PostStoreOptions } from './health-library.fake-store';
 
 export const CLINIC_ID = 'clinic-1';
+export const CLINIC_NAME = 'Dr. Test Clinic';
 export const POST_ID = 'post-1';
 
 export const PATIENT: HealthLibraryActor = { userId: 'patient-1', role: 'PATIENT' };
@@ -61,9 +62,11 @@ export interface HealthLibraryHarness {
   log: jest.Mock;
   uploadFile: jest.Mock<
     Promise<UploadResult>,
-    [Buffer, string, AssetType, string, (boolean | undefined)?]
+    [Buffer, string, AssetType, string, (boolean | undefined)?, (string | undefined)?]
   >;
   deleteAsset: jest.Mock<Promise<boolean>, [string]>;
+  /** `clinic.findUnique` stand-in (the clinic name files covers in the public bucket). */
+  clinicFindUnique: jest.Mock<Promise<{ name: string } | null>, [PrismaDelegateArgs]>;
   /** HealthLibraryTranslationService stand-in: `localize` passes posts through untouched. */
   translations: { localize: jest.Mock; schedule: jest.Mock };
   /** Audit info passed to the nth `executeHealthcareWrite` call (0-based). */
@@ -113,7 +116,13 @@ export function createStatefulHarness(
 function buildHarness(store?: PostStore): HealthLibraryHarness {
   const post = createDelegateMock(store);
   const cache = createFakeCache();
-  const client = { healthLibraryPost: post } as unknown as PrismaTransactionClient;
+  const clinicFindUnique = jest
+    .fn<Promise<{ name: string } | null>, [PrismaDelegateArgs]>()
+    .mockResolvedValue({ name: CLINIC_NAME });
+  const client = {
+    healthLibraryPost: post,
+    clinic: { findUnique: clinicFindUnique },
+  } as unknown as PrismaTransactionClient;
 
   const executeHealthcareRead = jest.fn(<T>(operation: DbOperation<T>): Promise<T> =>
     operation(client)
@@ -125,7 +134,7 @@ function buildHarness(store?: PostStore): HealthLibraryHarness {
   const log = jest.fn().mockResolvedValue(undefined);
   const uploadFile = jest.fn<
     Promise<UploadResult>,
-    [Buffer, string, AssetType, string, (boolean | undefined)?]
+    [Buffer, string, AssetType, string, (boolean | undefined)?, (string | undefined)?]
   >();
   const deleteAsset = jest.fn<Promise<boolean>, [string]>().mockResolvedValue(true);
   const translations = {
@@ -152,6 +161,7 @@ function buildHarness(store?: PostStore): HealthLibraryHarness {
     log,
     uploadFile,
     deleteAsset,
+    clinicFindUnique,
     translations,
     auditOf: (callIndex = 0): AuditInfo => {
       const audit = executeHealthcareWrite.mock.calls[callIndex]?.[1] as AuditInfo | undefined;

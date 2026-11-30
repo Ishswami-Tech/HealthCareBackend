@@ -15,6 +15,11 @@
  * - Format: https://{endpoint}/{access-key-id}:{bucket}
  * - Set CDN_URL environment variable only if using a different CDN provider (e.g., Cloudflare, AWS CloudFront)
  *
+ * Public files (isPublic uploads): set S3_PUBLIC_BUCKET (a bucket with Contabo "Public sharing"
+ * on) and S3_TENANT_ID or S3_PUBLIC_BASE_URL. They are then stored there under
+ * `<clinic-slug>/shared/<folder>/...` with a link anyone can open; without these settings they
+ * stay in S3_BUCKET as before. See "Public-asset bucket" below.
+ *
  * Note: AWS SDK S3Client types are correctly resolved by TypeScript compiler.
  * ESLint's type-aware rules have limitations resolving complex external type definitions.
  * All type assertions below are safe and verified by TypeScript compilation.
@@ -125,6 +130,93 @@ export function isPhiStorageFolder(folder: string): boolean {
   return PHI_STORAGE_FOLDERS.includes(top);
 }
 
+// ---------------------------------------------------------------------------
+// Public-asset bucket (S3_PUBLIC_BUCKET).
+//
+// Objects meant to be opened by anyone with the link (Health Library covers, QR
+// codes, video virtual backgrounds) go to a separate bucket with Contabo "Public
+// sharing" switched on, so the main bucket, which holds patient files, stays private.
+// Contabo serves a shared bucket anonymously only as
+// `https://<region>.contabostorage.com/<s3TenantId>:<bucket>/<key>`; the
+// `<access-key-id>:<bucket>` form returns 404 and plain path-style returns 401.
+//
+// Key layout in the public bucket: `<scope>/<app>/<folder>/<uuid>-<file>`, where scope
+// is the clinic's slug (or `platform`), app is `frontend` | `mobile` | `shared`
+// (uploads made by the API are `shared`), and folder is the AssetType value. Keys in
+// the private bucket start with the folder itself, so the first segment of a key
+// tells which bucket it is in (see `isPublicBucketKey`).
+// ---------------------------------------------------------------------------
+
+/** Top-level folders written to the PRIVATE bucket (AssetType values + recordings). */
+export const PRIVATE_BUCKET_FOLDERS: readonly string[] = [
+  'qr-codes',
+  'invoices',
+  'prescriptions',
+  'medical-records',
+  'images',
+  'documents',
+  'library-covers',
+  'video-recordings',
+];
+
+/** Scope used in the public bucket for assets that belong to no clinic. */
+export const PLATFORM_STORAGE_SCOPE = 'platform';
+
+/**
+ * Folder-safe slug of a clinic name: `Dr. Chandrakumar Deshmukh` -> `dr-chandrakumar-deshmukh`.
+ * Never one of the private-bucket folder names, so a public key can't be mistaken for a
+ * private one. Falls back to PLATFORM_STORAGE_SCOPE for an empty result.
+ */
+export function slugifyStorageScope(value: string | null | undefined): string {
+  const slug = (value ?? '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 63)
+    .replace(/-+$/g, '');
+  if (!slug) {
+    return PLATFORM_STORAGE_SCOPE;
+  }
+  return PRIVATE_BUCKET_FOLDERS.includes(slug) ? `${slug}-clinic` : slug;
+}
+
+/**
+ * True when `key` is in the public bucket (its first segment is a scope, not a folder).
+ * A URL (`https://...`, `s3://...`) or a key with no folder is never a public-bucket key.
+ */
+export function isPublicBucketKey(key: string): boolean {
+  const segments = key.split('/');
+  const first = segments[0] ?? '';
+  return (
+    segments.length > 1 &&
+    first.length > 0 &&
+    !first.includes(':') &&
+    !PRIVATE_BUCKET_FOLDERS.includes(first)
+  );
+}
+
+/**
+ * Anonymous base URL of the public bucket: S3_PUBLIC_BASE_URL when set, otherwise the
+ * Contabo shared-bucket form built from the endpoint and S3_TENANT_ID. Empty when
+ * neither is available (the public bucket is then not used).
+ */
+export function buildPublicBaseUrl(options: {
+  explicitBaseUrl?: string | undefined;
+  endpoint?: string | undefined;
+  tenantId?: string | undefined;
+  bucket?: string | undefined;
+}): string {
+  if (options.explicitBaseUrl) {
+    return trimTrailingSlashes(options.explicitBaseUrl);
+  }
+  if (options.endpoint && options.tenantId && options.bucket) {
+    return `${trimTrailingSlashes(options.endpoint)}/${options.tenantId}:${options.bucket}`;
+  }
+  return '';
+}
+
 /** The fields of an AWS SDK v3 service error this module looks at. */
 type S3ServiceErrorLike = Error & { $metadata?: { httpStatusCode?: number } };
 
@@ -222,6 +314,8 @@ interface S3Config {
   forcePathStyle?: boolean; // Required for Contabo and other S3-compatible providers
   cdnUrl?: string; // CDN URL for public assets
   publicUrlExpiration?: number; // URL expiration in seconds (default: 1 hour)
+  publicBucket?: string; // Bucket with public sharing on, for isPublic uploads (S3_PUBLIC_BUCKET)
+  publicBaseUrl?: string; // Anonymous URL base of publicBucket, no trailing slash
 }
 
 /**
@@ -303,6 +397,19 @@ export class S3StorageService implements OnModuleInit {
       cdnUrl,
       publicUrlExpiration: this.configService.get<number>('S3_PUBLIC_URL_EXPIRATION', 3600),
     };
+
+    // Public-asset bucket: used only when both the bucket and its anonymous URL are known.
+    const publicBucket = this.configService.get<string>('S3_PUBLIC_BUCKET', '');
+    const publicBaseUrl = buildPublicBaseUrl({
+      explicitBaseUrl: this.configService.get<string>('S3_PUBLIC_BASE_URL', ''),
+      endpoint,
+      tenantId: this.configService.get<string>('S3_TENANT_ID', ''),
+      bucket: publicBucket,
+    });
+    if (publicBucket && publicBaseUrl) {
+      this.config.publicBucket = publicBucket;
+      this.config.publicBaseUrl = publicBaseUrl;
+    }
 
     // Same truthiness the rest of this service uses for `config.enabled`.
     this.s3Configured = Boolean(this.config.enabled) && Boolean(this.config.bucket);
@@ -458,6 +565,8 @@ export class S3StorageService implements OnModuleInit {
    * @param useBackgroundClient - Use the long-timeout client meant for queued/background
    *   callers that have no HTTP request waiting on the result (see `onModuleInit`). Leave
    *   false for anything invoked synchronously from a request handler.
+   * @param publicScope - For public files: the owner's folder in the public bucket (a clinic
+   *   name or slug, see `slugifyStorageScope`); defaults to `platform`. Ignored for private files.
    */
   async uploadFile(
     fileBuffer: Buffer,
@@ -465,16 +574,22 @@ export class S3StorageService implements OnModuleInit {
     folder: string,
     contentType: string,
     isPublic = false,
-    useBackgroundClient = false
+    useBackgroundClient = false,
+    publicScope?: string
   ): Promise<UploadResult> {
-    const fileKey = `${folder}/${uuidv4()}-${fileName}`;
+    // Public files go to the public bucket when one is configured; PHI folders never do.
+    const usePublicBucket =
+      isPublic && Boolean(this.config.publicBucket) && !isPhiStorageFolder(folder);
+    const fileKey = usePublicBucket
+      ? `${slugifyStorageScope(publicScope)}/shared/${folder}/${uuidv4()}-${fileName}`
+      : `${folder}/${uuidv4()}-${fileName}`;
     const activeClient = useBackgroundClient ? this.s3ClientBackground : this.s3Client;
 
     // Try S3 first if enabled
     if (this.config.enabled && activeClient) {
       try {
         const command = new PutObjectCommand({
-          Bucket: this.config.bucket,
+          Bucket: usePublicBucket ? this.config.publicBucket : this.config.bucket,
           Key: fileKey,
           Body: fileBuffer,
           ContentType: contentType,
@@ -486,7 +601,9 @@ export class S3StorageService implements OnModuleInit {
         await client.send(command);
 
         // Generate public URL
-        const url = this.generatePublicUrl(fileKey, isPublic);
+        const url = usePublicBucket
+          ? `${this.config.publicBaseUrl}/${fileKey}`
+          : this.generatePublicUrl(fileKey, isPublic);
 
         return {
           success: true,
@@ -731,9 +848,14 @@ export class S3StorageService implements OnModuleInit {
       !key.startsWith('/storage/') &&
       !path.isAbsolute(key)
     ) {
+      // A key whose first segment is a scope (not a folder) lives in the public bucket.
+      const bucket =
+        this.config.publicBucket && isPublicBucketKey(key)
+          ? this.config.publicBucket
+          : this.config.bucket;
       try {
         const command = new DeleteObjectCommand({
-          Bucket: this.config.bucket,
+          Bucket: bucket,
           Key: key,
         });
         // Type assertion - verified safe by TypeScript compilation
@@ -744,7 +866,7 @@ export class S3StorageService implements OnModuleInit {
           LogLevel.DEBUG,
           `File deleted from S3: ${key}`,
           'S3StorageService.deleteFile',
-          { key, bucket: this.config.bucket }
+          { key, bucket }
         );
         return true;
       } catch (error) {
@@ -756,7 +878,7 @@ export class S3StorageService implements OnModuleInit {
           {
             error: error instanceof Error ? error.message : String(error),
             key,
-            bucket: this.config.bucket,
+            bucket,
           }
         );
         // Fall through to local storage

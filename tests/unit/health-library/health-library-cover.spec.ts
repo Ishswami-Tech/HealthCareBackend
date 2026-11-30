@@ -18,6 +18,7 @@ import {
 } from '@services/health-library/health-library-cover.util';
 import {
   CLINIC_ID,
+  CLINIC_NAME,
   DOCTOR,
   GIF_BYTES,
   JPEG_BYTES,
@@ -139,15 +140,34 @@ describe('HealthLibraryService.setCoverImage', () => {
           DOCTOR
         );
 
-        const [buffer, fileName, assetType, contentType, isPublic] =
+        const [buffer, fileName, assetType, contentType, isPublic, publicScope] =
           h.uploadFile.mock.calls[0] ?? [];
         expect(buffer).toBe(bytes);
         expect(fileName).toMatch(new RegExp(`^${POST_ID}-\\d+\\.${extension}$`));
         expect(assetType).toBe('library-covers');
         expect(contentType).toBe(detectedMime);
         expect(isPublic).toBe(true);
+        expect(publicScope).toBe(CLINIC_NAME);
       }
     );
+
+    it('files the cover under the clinic name, read for the post clinic only', async () => {
+      await h.service.setCoverImage(POST_ID, CLINIC_ID, makeFile(JPEG_BYTES), DOCTOR);
+
+      expect(h.clinicFindUnique).toHaveBeenCalledWith({
+        where: { id: CLINIC_ID },
+        select: { name: true },
+      });
+      expect(h.uploadFile.mock.calls[0]?.[5]).toBe(CLINIC_NAME);
+    });
+
+    it('falls back to the clinic id when the clinic name cannot be read', async () => {
+      h.clinicFindUnique.mockRejectedValueOnce(new Error('db down'));
+
+      await h.service.setCoverImage(POST_ID, CLINIC_ID, makeFile(JPEG_BYTES), DOCTOR);
+
+      expect(h.uploadFile.mock.calls[0]?.[5]).toBe(CLINIC_ID);
+    });
 
     it('responds 404 for an unknown post before uploading anything', async () => {
       h.post.findFirst.mockResolvedValue(null);

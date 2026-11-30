@@ -92,13 +92,16 @@ export class StaticAssetService {
 
   /**
    * Upload generic file
+   * @param publicScope - For public files: the owning clinic's name or slug, used as its
+   *   folder in the public bucket (`<scope>/shared/<assetType>/...`). Defaults to `platform`.
    */
   async uploadFile(
     fileBuffer: Buffer,
     fileName: string,
     assetType: AssetType,
     contentType: string,
-    isPublic = false
+    isPublic = false,
+    publicScope?: string
   ): Promise<UploadResult> {
     const startTime = Date.now();
     try {
@@ -107,7 +110,9 @@ export class StaticAssetService {
         fileName,
         assetType,
         contentType,
-        isPublic
+        isPublic,
+        false,
+        publicScope
       );
 
       await this.loggingService.log(

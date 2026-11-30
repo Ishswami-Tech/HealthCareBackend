@@ -59,6 +59,14 @@ CDN_URL=https://cdn.yourdomain.com
 
 # Presigned URL expiration (seconds, default: 3600 = 1 hour)
 S3_PUBLIC_URL_EXPIRATION=3600
+# Public files (Health Library covers, QR codes, video backgrounds): a separate bucket with
+# Contabo "Public sharing" on, so S3_BUCKET (patient files) stays private. Contabo serves it
+# anonymously only as https://{endpoint}/{s3TenantId}:{bucket}/{key}; the tenant id is the
+# s3TenantId in the bucket's page URL in the Contabo panel. Leave S3_PUBLIC_BUCKET empty to
+# keep public files in S3_BUCKET. S3_PUBLIC_BASE_URL overrides the derived base URL.
+S3_PUBLIC_BUCKET=
+S3_TENANT_ID=
+S3_PUBLIC_BASE_URL=
 ```
 
 ### Local Storage Only (No S3)

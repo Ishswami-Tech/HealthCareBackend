@@ -428,7 +428,8 @@ export class HealthLibraryService {
       `${id}-${Date.now()}.${type.extension}`,
       AssetType.LIBRARY_COVER,
       type.mimeType,
-      true
+      true,
+      await this.clinicStorageScope(clinicId)
     );
     if (!uploaded.success) {
       throw new InternalServerErrorException('Could not store the cover image');
@@ -449,6 +450,32 @@ export class HealthLibraryService {
     }
 
     return { url: uploaded.url, key: uploaded.key };
+  }
+
+  /**
+   * The clinic's folder in the public bucket: its name (slugified by the storage layer,
+   * e.g. `dr-chandrakumar-deshmukh`). Falls back to the clinic id when the name can't be
+   * read, so a cover is never filed under another clinic or the shared `platform` folder.
+   */
+  private async clinicStorageScope(clinicId: string): Promise<string> {
+    try {
+      const clinic = await this.databaseService.executeHealthcareRead<{ name: string } | null>(
+        async client =>
+          (
+            client as unknown as {
+              clinic: {
+                findUnique(args: PrismaDelegateArgs): Promise<{ name: string } | null>;
+              };
+            }
+          ).clinic.findUnique({
+            where: { id: clinicId },
+            select: { name: true },
+          } as PrismaDelegateArgs)
+      );
+      return clinic?.name?.trim() || clinicId;
+    } catch {
+      return clinicId;
+    }
   }
 
   /** Best-effort object removal: failures are logged, never thrown. */
