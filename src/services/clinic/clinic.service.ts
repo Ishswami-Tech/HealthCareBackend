@@ -164,6 +164,7 @@ import {
   EmailProvider,
   type ProviderConfig,
 } from '@core/types/communication.types';
+import { clinicMembershipWhere } from '@services/users/clinic-membership.util';
 
 @Injectable()
 export class ClinicService {
@@ -2180,28 +2181,7 @@ export class ClinicService {
       >(async client => {
         const typedClient = client as unknown as PrismaTransactionClientWithDelegates;
         const result = await typedClient.user.findMany({
-          where: {
-            OR: [
-              // Users associated via their primary clinic assignment
-              { primaryClinicId: id },
-              // Doctors linked via the DoctorClinic join table
-              { doctor: { clinics: { some: { clinicId: id } } } },
-              // Profile-based staff associations
-              { receptionists: { clinicId: id } },
-              { clinicAdmins: { clinicId: id } },
-              { pharmacist: { clinicId: id } },
-              { nurse: { clinicId: id } },
-              { therapist: { clinicId: id } },
-              { labTechnician: { clinicId: id } },
-              { counselor: { clinicId: id } },
-              { supportStaff: { clinicId: id } },
-              { financeBilling: { clinicId: id } },
-              // Many-to-many clinic relation
-              { clinics: { some: { id } } },
-              // RBAC UserRole assignments
-              { userRoles: { some: { clinicId: id, isActive: true } } },
-            ],
-          } as PrismaDelegateArgs,
+          where: clinicMembershipWhere(id) as PrismaDelegateArgs,
           // NOTE: Use ONLY `select` (never mix with `include`). Nest doctor inside select.
           select: {
             id: true,

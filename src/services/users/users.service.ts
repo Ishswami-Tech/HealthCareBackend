@@ -35,6 +35,7 @@ import { AuditInfo } from '@core/types/database.types';
 import { formatISODateInIST, nowIso } from '@utils/date-time.util';
 import { readStaffLocation } from '@utils/staff-location.util';
 import { normalizeAuthPhoneNumber } from '../auth/core/phone-normalizer.util';
+import { clinicMembershipWhere } from '@services/users/clinic-membership.util';
 
 export interface ProfileCompletionValidationResult {
   isComplete: boolean;
@@ -157,7 +158,8 @@ export class UsersService {
   }
 
   async findAll(role?: Role, clinicId?: string, locationId?: string): Promise<UserResponseDto[]> {
-    const cacheKey = `users:all:${role || 'all'}:${clinicId || 'global'}:${locationId || 'any-location'}`;
+    // `members`: clinic-scoped lists include doctors and staff (older entries held patients only).
+    const cacheKey = `users:all:members:${role || 'all'}:${clinicId || 'global'}:${locationId || 'any-location'}`;
 
     return this.cacheService.cache(
       cacheKey,
@@ -177,9 +179,9 @@ export class UsersService {
           if (role) {
             where['role'] = role;
           }
-          // 🔒 TENANT ISOLATION: Filter by clinic when clinicId is provided
+          // 🔒 TENANT ISOLATION: only users who belong to this clinic (patients, doctors and staff)
           if (clinicId) {
-            where['clinics'] = { some: { id: clinicId } };
+            Object.assign(where, clinicMembershipWhere(clinicId));
           }
           // Scope doctors to one clinic location (e.g. patient booking at a
           // specific branch): only doctors with a DoctorClinic row at that

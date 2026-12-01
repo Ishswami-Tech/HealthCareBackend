@@ -6,6 +6,7 @@
  */
 
 import { UsersService } from '@services/users/users.service';
+import { clinicMembershipWhere } from '@services/users/clinic-membership.util';
 import { Role } from '@core/types/enums.types';
 
 type Deps = ConstructorParameters<typeof UsersService>;
@@ -135,16 +136,32 @@ describe('UsersService', () => {
       expect(result[0]).not.toHaveProperty('password');
     });
 
-    it('filters by role and clinic', async () => {
+    it('filters by role and clinic membership', async () => {
       const h = createHarness();
 
       await h.service.findAll(Role.DOCTOR, 'clinic-1');
 
       expect(h.client.user.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { role: Role.DOCTOR, clinics: { some: { id: 'clinic-1' } } },
+          where: { role: Role.DOCTOR, ...clinicMembershipWhere('clinic-1') },
           include: expect.objectContaining({ doctor: true, patient: false }),
         })
+      );
+    });
+
+    it('lists the clinic doctors and staff, not only its patients', async () => {
+      const h = createHarness();
+
+      await h.service.findAll(undefined, 'clinic-1');
+
+      const [args] = h.client.user.findMany.mock.calls[0] as [{ where: { OR: unknown[] } }];
+      expect(args.where.OR).toEqual(
+        expect.arrayContaining([
+          { clinics: { some: { id: 'clinic-1' } } },
+          { doctor: { clinics: { some: { clinicId: 'clinic-1' } } } },
+          { clinicAdmins: { clinicId: 'clinic-1' } },
+          { primaryClinicId: 'clinic-1' },
+        ])
       );
     });
 
@@ -168,17 +185,17 @@ describe('UsersService', () => {
       await h.service.findAll();
 
       expect(h.cacheService.cache).toHaveBeenCalledWith(
-        'users:all:DOCTOR:clinic-1:any-location',
+        'users:all:members:DOCTOR:clinic-1:any-location',
         expect.any(Function),
         expect.objectContaining({ containsPHI: true })
       );
       expect(h.cacheService.cache).toHaveBeenCalledWith(
-        'users:all:DOCTOR:clinic-1:loc-1',
+        'users:all:members:DOCTOR:clinic-1:loc-1',
         expect.any(Function),
         expect.objectContaining({ containsPHI: true })
       );
       expect(h.cacheService.cache).toHaveBeenCalledWith(
-        'users:all:all:global:any-location',
+        'users:all:members:all:global:any-location',
         expect.any(Function),
         expect.any(Object)
       );
@@ -191,7 +208,7 @@ describe('UsersService', () => {
 
       expect(h.client.user.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { role: Role.DOCTOR, clinics: { some: { id: 'clinic-1' } } },
+          where: { role: Role.DOCTOR, ...clinicMembershipWhere('clinic-1') },
         })
       );
     });
