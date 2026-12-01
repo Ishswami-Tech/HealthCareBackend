@@ -62,6 +62,7 @@ function buildService() {
   const reminders = {
     scheduleReminder: jest.fn().mockResolvedValue({ success: true, reminderId: 'r-1' }),
     cancelAppointmentReminder: jest.fn().mockResolvedValue(undefined),
+    clearAppointmentReminder: jest.fn().mockResolvedValue(true),
   };
   const queue = { getClinicQueue: jest.fn().mockResolvedValue([]) };
   const logging = { log: jest.fn().mockResolvedValue(undefined) };
@@ -169,11 +170,28 @@ describe('AppointmentsService', () => {
         expect.objectContaining({ doctorId: 'doctor-1', patientId: 'patient-1' }),
         expect.objectContaining({ clinicId: CLINIC, userId: 'user-admin', doctorId: 'doctor-1' })
       );
-      expect(reminders.scheduleReminder).toHaveBeenCalled();
+      // A video booking gets its reminder only once confirmed (paid / slot confirmed).
+      expect(reminders.scheduleReminder).not.toHaveBeenCalled();
       expect(events.emitEnterprise).toHaveBeenCalledWith(
         'appointment.created',
         expect.objectContaining({ clinicId: CLINIC })
       );
+    });
+
+    it('queues the reminder at create for an in-person visit, by its fixed job id', async () => {
+      const { service, reminders, db } = buildService();
+      Object.assign(db, { findSubscriptionsSafe: jest.fn().mockResolvedValue([]) });
+
+      const result = await service.createAppointment(
+        videoBooking({ type: 'IN_PERSON', locationId: 'loc-1' } as Partial<CreateAppointmentDto>),
+        'user-admin',
+        CLINIC,
+        Role.CLINIC_ADMIN
+      );
+
+      expect(result.success).toBe(true);
+      expect(reminders.scheduleReminder).toHaveBeenCalledTimes(1);
+      expect(reminders.scheduleReminder.mock.calls[0]?.[4]).toBe('appointment_reminder');
     });
 
     it('keeps an explicit doctorId without looking up the clinic doctor', async () => {
@@ -338,9 +356,9 @@ describe('AppointmentsService', () => {
         'doctor-1',
         CLINIC
       );
-      expect(reminders.cancelAppointmentReminder).toHaveBeenCalledWith(
+      expect(reminders.clearAppointmentReminder).toHaveBeenCalledWith(
         'appt-1',
-        'appointment_reminder'
+        'appointment cancelled'
       );
       expect(events.emitEnterprise).toHaveBeenCalledWith(
         'appointment.cancelled',
@@ -377,7 +395,7 @@ describe('AppointmentsService', () => {
 
     it('still cancels when clearing the queued reminder fails', async () => {
       const { service, reminders } = buildService();
-      reminders.cancelAppointmentReminder.mockRejectedValue(new Error('queue down'));
+      reminders.clearAppointmentReminder.mockRejectedValue(new Error('queue down'));
 
       const result = await service.cancelAppointment(
         'appt-1',

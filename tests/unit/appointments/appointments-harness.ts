@@ -126,7 +126,10 @@ export function buildHarness(options: { db?: FakeDb } = {}) {
   const checkInPlugin = {
     process: jest.fn(async (..._args: unknown[]) => ({ success: true })),
   };
-  const reminders = { rescheduleReminder: jest.fn(async (..._args: unknown[]) => undefined) };
+  const reminders = {
+    rescheduleReminder: jest.fn(async (..._args: unknown[]) => undefined),
+    clearAppointmentReminder: jest.fn(async (..._args: unknown[]) => true),
+  };
   const config = { getEnv: jest.fn((_key: string, fallback: string) => fallback) };
 
   const noop = {} as never;
@@ -173,6 +176,7 @@ export function buildHarness(options: { db?: FakeDb } = {}) {
     queue,
     core,
     rbac,
+    reminders,
   };
 }
 
