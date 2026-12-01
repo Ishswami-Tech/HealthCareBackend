@@ -104,7 +104,7 @@ describe('HealthLibraryService', () => {
 
       for (const item of forPatient.items) {
         expect(item).not.toHaveProperty('authorId');
-        expect(item.authorName).toBe('Asha Rao');
+        expect(item.authorName).toBe('Dr. Asha Rao');
       }
       for (const item of forAuthor.items) {
         expect(item.authorId).toBe('author-1');

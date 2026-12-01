@@ -9,13 +9,26 @@ import {
 import type { HealthLibraryLanguage, HealthLibraryPostResponse } from '@dtos/health-library.dto';
 import type { HealthLibraryPostRow } from '@services/health-library/health-library.types';
 
+/** Roles whose byline reads "Dr. …" (the clinic's doctors). */
+const DOCTOR_AUTHOR_ROLES = new Set(['DOCTOR', 'ASSISTANT_DOCTOR']);
+
+/**
+ * The byline name: first and last name, with "Dr." in front for a doctor author unless the name
+ * already starts with it. Other staff keep their plain name.
+ */
+export function healthLibraryAuthorName(author: HealthLibraryPostRow['author']): string | null {
+  if (!author) return null;
+  const name = [author.firstName, author.lastName].filter(Boolean).join(' ').trim();
+  if (!name) return null;
+  if (!DOCTOR_AUTHOR_ROLES.has(String(author.role).toUpperCase())) return name;
+  return /^dr\.?\s/i.test(name) ? name : `Dr. ${name}`;
+}
+
 export function toHealthLibraryResponse(
   row: HealthLibraryPostRow,
   includeAuthorId: boolean
 ): HealthLibraryPostResponse {
-  const authorName = row.author
-    ? [row.author.firstName, row.author.lastName].filter(Boolean).join(' ').trim() || null
-    : null;
+  const authorName = healthLibraryAuthorName(row.author);
 
   return {
     id: row.id,
