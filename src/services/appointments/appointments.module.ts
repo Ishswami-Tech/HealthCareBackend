@@ -53,6 +53,7 @@ import { ClinicEligibilityPlugin } from './plugins/eligibility/clinic-eligibilit
 
 import { AppointmentNotificationService } from './plugins/notifications/appointment-notification.service';
 import { AppointmentReminderService } from './plugins/reminders/appointment-reminder.service';
+import { AppointmentReminderLifecycleListener } from '@services/appointments/plugins/reminders/appointment-reminder-lifecycle.listener';
 import { AppointmentAnalyticsService } from './plugins/analytics/appointment-analytics.service';
 import { AppointmentFollowUpService } from './plugins/followup/appointment-followup.service';
 import { AppointmentLocationService } from './plugins/location/appointment-location.service';
@@ -187,6 +188,7 @@ import { EHRModule } from '@services/ehr/ehr.module';
 
     AppointmentNotificationService,
     AppointmentReminderService,
+    AppointmentReminderLifecycleListener,
     AppointmentAnalyticsService,
     AppointmentFollowUpService,
     AppointmentLocationService,

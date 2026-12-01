@@ -14,6 +14,7 @@ import { CacheService } from '@infrastructure/cache/cache.service';
 import { DatabaseService } from '@infrastructure/database/database.service';
 import { EventService } from '@infrastructure/events/event.service';
 import { AppointmentNotificationService } from '@services/appointments/plugins/notifications/appointment-notification.service';
+import { isReminderDeliverable } from '@services/appointments/plugins/reminders/appointment-reminder.util';
 import { WhatsAppService } from '@communication/channels/whatsapp/whatsapp.service';
 import { DoctorSummaryService } from '@communication/services/doctor-summary.service';
 
@@ -21,11 +22,7 @@ import { DoctorSummaryService } from '@communication/services/doctor-summary.ser
 import { HealthcareError } from '@core/errors';
 import { ErrorCode } from '@core/errors/error-codes.enum';
 import { LogType, LogLevel, type IEventService, isEventService } from '@core/types';
-import {
-  AppointmentStatus,
-  AppointmentType,
-  HealthRecordUploadStatus,
-} from '@core/types/enums.types';
+import { HealthRecordUploadStatus } from '@core/types/enums.types';
 import {
   JobType,
   type CanonicalJobEnvelope,
@@ -1079,23 +1076,24 @@ export class QueueProcessor {
       notificationData.scheduledFor = scheduledFor;
     }
 
-    // Video appointments only get reminders once the appointment is actually
-    // confirmed (payment/doctor-confirmation) — an unconfirmed video call may
-    // still be awaiting payment or get auto-cancelled, so reminding about it
-    // is misleading. In-person and home-visit appointments have no such
-    // payment gate and keep the previous unconditional behavior.
-    const appointment = await this.prisma.findAppointmentByIdSafe(notificationData.appointmentId);
-    if (
-      appointment &&
-      String(appointment.type) === String(AppointmentType.VIDEO_CALL) &&
-      String(appointment.status) !== String(AppointmentStatus.CONFIRMED)
-    ) {
+    // The status decides, read now, for every appointment type: a video call only while
+    // CONFIRMED (paid / slot confirmed), any other visit only while SCHEDULED or CONFIRMED. A
+    // cancelled, expired, no-show or completed visit (or one that no longer exists) gets no
+    // reminder, whichever path ended it and whether or not its job was removed.
+    // Read fresh, not through the query cache: a visit cancelled a moment ago must not still look
+    // SCHEDULED here.
+    const appointment = await this.readReminderAppointment(notificationData.appointmentId);
+    if (!appointment || !isReminderDeliverable(appointment.type, appointment.status)) {
       void this.loggingService.log(
         LogType.QUEUE,
         LogLevel.INFO,
-        `Skipping reminder for unconfirmed video appointment ${notificationData.appointmentId}`,
+        `Skipping reminder for appointment ${notificationData.appointmentId}: not active`,
         'QueueProcessor',
-        { appointmentId: notificationData.appointmentId, status: appointment.status }
+        {
+          appointmentId: notificationData.appointmentId,
+          status: appointment ? appointment.status : 'not found',
+          type: appointment ? appointment.type : undefined,
+        }
       );
       return { success: true };
     }
@@ -1119,6 +1117,29 @@ export class QueueProcessor {
     }
 
     return { success: true };
+  }
+
+  /** The appointment's type and status straight from the database (null when it is gone). */
+  private async readReminderAppointment(
+    appointmentId: string
+  ): Promise<{ type: string; status: string } | null> {
+    const row = await this.prisma.executeHealthcareRead(async client => {
+      const delegate = (
+        client as unknown as {
+          appointment: {
+            findUnique: (args: {
+              where: { id: string };
+              select: { type: true; status: true };
+            }) => Promise<{ type: string; status: string } | null>;
+          };
+        }
+      ).appointment;
+      return await delegate.findUnique({
+        where: { id: appointmentId },
+        select: { type: true, status: true },
+      });
+    });
+    return row ? { type: String(row.type), status: String(row.status) } : null;
   }
 
   processAppointmentAnalytics(job: Job<JobData>): { success: boolean } {

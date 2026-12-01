@@ -4,7 +4,27 @@ import { LoggingService } from '@infrastructure/logging';
 import { QueueService, JobPriority, HEALTHCARE_QUEUE } from '@infrastructure/queue';
 import { DatabaseService } from '@infrastructure/database';
 import { JobType } from '@core/types/queue.types';
+import { LogLevel, LogType } from '@core/types';
+import { formatDateKeyInIST } from '@utils/date-time.util';
 import type { ReminderSchedule, ReminderRule, ReminderResult } from '@core/types/appointment.types';
+import {
+  APPOINTMENT_REMINDER_CHANNELS,
+  APPOINTMENT_REMINDER_HOURS_BEFORE,
+  APPOINTMENT_REMINDER_TYPE,
+  resolveReminderScheduledFor,
+} from '@services/appointments/plugins/reminders/appointment-reminder.util';
+
+/** The appointment fields the reminder needs. */
+export interface ReminderAppointment {
+  id: string;
+  patientId: string;
+  doctorId: string;
+  clinicId: string;
+  type?: string | null;
+  date: Date | string;
+  time?: string | null;
+  notes?: string | null;
+}
 
 // Re-export types for backward compatibility
 export type { ReminderSchedule, ReminderRule, ReminderResult };
@@ -211,6 +231,66 @@ export class AppointmentReminderService {
       });
       return false;
     }
+  }
+
+  /**
+   * Removes the appointment's reminder job if there is one. Idempotent: a missing job (never
+   * queued, already sent or already removed) is not an error. Never throws.
+   */
+  async clearAppointmentReminder(appointmentId: string, reason: string): Promise<boolean> {
+    const jobId = this.buildReminderJobId(appointmentId, APPOINTMENT_REMINDER_TYPE);
+    try {
+      const removed = await this.queueService.removeJob(HEALTHCARE_QUEUE, jobId);
+      if (removed) {
+        void this.loggingService.log(
+          LogType.QUEUE,
+          LogLevel.INFO,
+          `Appointment reminder removed (${reason})`,
+          'AppointmentReminderService',
+          { appointmentId, jobId }
+        );
+      }
+      return removed;
+    } catch (error) {
+      void this.loggingService.log(
+        LogType.QUEUE,
+        LogLevel.WARN,
+        `Could not remove appointment reminder (${reason})`,
+        'AppointmentReminderService',
+        { appointmentId, jobId, error: error instanceof Error ? error.message : 'Unknown error' }
+      );
+      return false;
+    }
+  }
+
+  /**
+   * (Re)queues the appointment's reminder for its current slot: any job already queued for it is
+   * replaced, so confirming twice or moving the slot leaves exactly one job, at the right time.
+   */
+  async scheduleAppointmentReminder(appointment: ReminderAppointment): Promise<ReminderResult> {
+    return await this.rescheduleReminder(
+      appointment.id,
+      appointment.patientId,
+      appointment.doctorId,
+      appointment.clinicId,
+      APPOINTMENT_REMINDER_TYPE,
+      APPOINTMENT_REMINDER_HOURS_BEFORE,
+      [...APPOINTMENT_REMINDER_CHANNELS],
+      {
+        patientName: 'Patient',
+        doctorName: 'Doctor',
+        appointmentDate:
+          appointment.date instanceof Date
+            ? formatDateKeyInIST(appointment.date)
+            : appointment.date,
+        appointmentTime: appointment.time ?? '',
+        location: 'Clinic',
+        clinicName: 'Healthcare App',
+        ...(appointment.type ? { appointmentType: appointment.type } : {}),
+        ...(appointment.notes ? { notes: appointment.notes } : {}),
+      },
+      resolveReminderScheduledFor(appointment.date, appointment.time)
+    );
   }
 
   async cancelAppointmentReminder(

@@ -54,6 +54,11 @@ import { ClinicConfirmationPlugin } from './plugins/confirmation/clinic-confirma
 import { ClinicLocationPlugin } from './plugins/location/clinic-location.plugin';
 import { ClinicFollowUpPlugin } from './plugins/followup/clinic-followup.plugin';
 import { AppointmentReminderService } from './plugins/reminders/appointment-reminder.service';
+import {
+  isReminderTerminalStatus,
+  resolveReminderScheduledFor,
+  shouldQueueReminderOnCreate,
+} from '@services/appointments/plugins/reminders/appointment-reminder.util';
 import { ClinicVideoPlugin } from './plugins/video/clinic-video.plugin';
 import { CheckInService } from './plugins/checkin/check-in.service';
 
@@ -399,15 +404,7 @@ export class AppointmentsService {
     appointmentTime: string | undefined,
     hoursBefore: number
   ): Date {
-    const appointmentDateTime =
-      parseIstDateTime(appointmentDate, appointmentTime) ??
-      (appointmentDate ? new Date(appointmentDate) : null);
-
-    if (appointmentDateTime instanceof Date && !Number.isNaN(appointmentDateTime.getTime())) {
-      return new Date(appointmentDateTime.getTime() - hoursBefore * 60 * 60 * 1000);
-    }
-
-    return new Date(Date.now() + hoursBefore * 60 * 60 * 1000);
+    return resolveReminderScheduledFor(appointmentDate, appointmentTime, hoursBefore);
   }
 
   async processExpiredVideoSessionClosures(settings?: {
@@ -2710,34 +2707,52 @@ export class AppointmentsService {
 
       // Schedule the automatic reminder for this appointment.
       // The reminder plugin converts the appointment time into an actual delayed execution window.
-      void this.appointmentReminderService
-        .scheduleReminder(
-          (result.data as Record<string, unknown>)?.['id'] as string,
-          createDto.patientId,
-          createDto.doctorId,
-          clinicId,
-          'appointment_reminder',
-          0.25,
-          ['email', 'whatsapp'],
-          {
-            patientName: 'Patient',
-            doctorName: 'Doctor',
-            appointmentDate: createDto.appointmentDate ?? formatDateKeyInIST(new Date()),
-            appointmentTime:
-              (createDto as CreateAppointmentDto & { time?: string }).time ?? '10:00',
-            location: 'Clinic',
-            clinicName: this.configService.getEnv('APP_NAME', 'Healthcare App'),
-            appointmentType: createDto.type,
-            notes: createDto.notes,
-          },
-          this.resolveAppointmentReminderScheduledFor(
-            createDto.appointmentDate,
-            (createDto as CreateAppointmentDto & { time?: string }).time,
-            0.25
+      // A video call gets its reminder only once it is CONFIRMED (paid / slot confirmed), from
+      // AppointmentReminderLifecycleListener: an unpaid booking expires within minutes and its
+      // reminder would sit in the queue until the slot.
+      if (shouldQueueReminderOnCreate(createDto.type)) {
+        void this.appointmentReminderService
+          .scheduleReminder(
+            (result.data as Record<string, unknown>)?.['id'] as string,
+            createDto.patientId,
+            createDto.doctorId,
+            clinicId,
+            'appointment_reminder',
+            0.25,
+            ['email', 'whatsapp'],
+            {
+              patientName: 'Patient',
+              doctorName: 'Doctor',
+              appointmentDate: createDto.appointmentDate ?? formatDateKeyInIST(new Date()),
+              appointmentTime:
+                (createDto as CreateAppointmentDto & { time?: string }).time ?? '10:00',
+              location: 'Clinic',
+              clinicName: this.configService.getEnv('APP_NAME', 'Healthcare App'),
+              appointmentType: createDto.type,
+              notes: createDto.notes,
+            },
+            this.resolveAppointmentReminderScheduledFor(
+              createDto.appointmentDate,
+              (createDto as CreateAppointmentDto & { time?: string }).time,
+              0.25
+            )
           )
-        )
-        .then(reminderResult => {
-          if (!reminderResult.success) {
+          .then(reminderResult => {
+            if (!reminderResult.success) {
+              void this.loggingService.log(
+                LogType.ERROR,
+                LogLevel.WARN,
+                'Failed to schedule appointment reminder',
+                'AppointmentsService.createAppointment',
+                {
+                  appointmentId: (result.data as Record<string, unknown>)?.['id'] as string,
+                  error: reminderResult.error ?? 'Unknown reminder scheduling failure',
+                  reminderId: reminderResult.reminderId,
+                }
+              );
+            }
+          })
+          .catch(reminderError => {
             void this.loggingService.log(
               LogType.ERROR,
               LogLevel.WARN,
@@ -2745,25 +2760,13 @@ export class AppointmentsService {
               'AppointmentsService.createAppointment',
               {
                 appointmentId: (result.data as Record<string, unknown>)?.['id'] as string,
-                error: reminderResult.error ?? 'Unknown reminder scheduling failure',
-                reminderId: reminderResult.reminderId,
+                error:
+                  reminderError instanceof Error ? reminderError.message : String(reminderError),
+                stack: reminderError instanceof Error ? reminderError.stack : undefined,
               }
             );
-          }
-        })
-        .catch(reminderError => {
-          void this.loggingService.log(
-            LogType.ERROR,
-            LogLevel.WARN,
-            'Failed to schedule appointment reminder',
-            'AppointmentsService.createAppointment',
-            {
-              appointmentId: (result.data as Record<string, unknown>)?.['id'] as string,
-              error: reminderError instanceof Error ? reminderError.message : String(reminderError),
-              stack: reminderError instanceof Error ? reminderError.stack : undefined,
-            }
-          );
-        });
+          });
+      }
 
       // Room creation for VIDEO_CALL appointments is handled dynamically during generateMeetingToken
       // No explicit pre-creation is needed.
@@ -4779,6 +4782,31 @@ export class AppointmentsService {
     clinicId: string,
     role: string = 'USER'
   ): Promise<unknown> {
+    const result = await this.applyStatusChange(appointmentId, updateDto, userId, clinicId, role);
+    // Every expiry (payment window, past video call, in-person), no-show and generic status
+    // change ends here: a visit that ended needs no reminder, so its queued job is removed.
+    // Idempotent (a missing job is fine), never throws, and not awaited: a queue that is briefly
+    // unreachable (cache failover) must not hold up a status change that already succeeded; the
+    // processor re-checks the status before anything is sent.
+    if (
+      isReminderTerminalStatus(String(updateDto.status)) &&
+      (result as { success?: boolean } | null)?.success !== false
+    ) {
+      void this.appointmentReminderService.clearAppointmentReminder(
+        appointmentId,
+        `status ${String(updateDto.status)}`
+      );
+    }
+    return result;
+  }
+
+  private async applyStatusChange(
+    appointmentId: string,
+    updateDto: UpdateAppointmentStatusDto,
+    userId: string,
+    clinicId: string,
+    role: string
+  ): Promise<unknown> {
     // 1. Get Appointment to validate existence and clinic isolation
     const appointment = (await this.getAppointmentById(
       appointmentId,
@@ -5354,9 +5382,9 @@ export class AppointmentsService {
       this.invalidateBookingUserCache((result.data as Record<string, unknown>)?.['userId']);
 
       try {
-        await this.appointmentReminderService.cancelAppointmentReminder(
+        await this.appointmentReminderService.clearAppointmentReminder(
           appointmentId,
-          'appointment_reminder'
+          'appointment cancelled'
         );
       } catch (reminderError) {
         void this.loggingService.log(
