@@ -116,7 +116,7 @@ export class UsersController {
   @Roles(Role.SUPER_ADMIN, Role.CLINIC_ADMIN, Role.RECEPTIONIST)
   @RequireResourcePermission('users', 'read')
   @PatientCache({
-    keyTemplate: 'users:all:members:{role}:{clinicId}',
+    keyTemplate: 'users:all:staff:{role}:{clinicId}',
     ttl: 1800, // 30 minutes
     tags: ['users', 'user_lists'],
     priority: 'normal',
