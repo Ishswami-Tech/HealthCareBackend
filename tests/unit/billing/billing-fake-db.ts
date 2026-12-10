@@ -234,8 +234,16 @@ export class FakeBillingDb {
     };
   }
 
-  private client(): Record<ModelName, ReturnType<FakeBillingDb['delegate']>> {
+  private client(): Record<ModelName, ReturnType<FakeBillingDb['delegate']>> & {
+    $executeRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<number>;
+  } {
     return {
+      // Advisory locks (pg_advisory_xact_lock) are a no-op here: the fake runs one operation at
+      // a time. The call is recorded so a test can assert the lock was taken.
+      $executeRaw: async (query: TemplateStringsArray, ...values: unknown[]): Promise<number> => {
+        await this.step(`$executeRaw:${query.join('?')}:${values.map(String).join(',')}`);
+        return 0;
+      },
       payment: this.delegate('payment'),
       invoice: this.delegate('invoice'),
       subscription: this.delegate('subscription'),

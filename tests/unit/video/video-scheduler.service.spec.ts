@@ -175,3 +175,167 @@ describe('VideoAppointmentSchedulerService.handleOpenVideoVisitReminders', () =>
     expect(cacheService.releaseLock).not.toHaveBeenCalled();
   });
 });
+
+describe('VideoAppointmentSchedulerService.handleExpiredPaymentWindows', () => {
+  // 2026-12-10: a booking was expired 36 s before its retry payment landed. The sweep now asks
+  // the gateway first, and also finds retry payments that carry no appointment link.
+  const lapsedRow = {
+    id: 'appt-1',
+    clinicId: 'clinic-1',
+    paymentExpiresAt: new Date(Date.now() - 10 * MINUTE),
+  };
+
+  function createSweep(resolution: string): {
+    scheduler: VideoAppointmentSchedulerService;
+    updateStatus: jest.Mock;
+    paymentUpdateMany: jest.Mock;
+    paymentCount: jest.Mock;
+    resolveLapsed: jest.Mock;
+    emitEnterprise: jest.Mock;
+    acquireLock: jest.Mock;
+    releaseLock: jest.Mock;
+  } {
+    const paymentUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const paymentCount = jest.fn().mockResolvedValue(0);
+    const databaseService = {
+      executeHealthcareRead: jest.fn(
+        async (operation: (client: unknown) => Promise<unknown>): Promise<unknown> =>
+          operation({ appointment: { findMany: jest.fn().mockResolvedValue([lapsedRow]) } })
+      ),
+      executeHealthcareWrite: jest.fn(
+        async (operation: (client: unknown) => Promise<unknown>): Promise<unknown> =>
+          operation({ payment: { updateMany: paymentUpdateMany, count: paymentCount } })
+      ),
+    };
+    const updateStatus = jest.fn().mockResolvedValue(undefined);
+    // The first answer decides; the re-check after the expiry finds nothing paid by default.
+    const resolveLapsed = jest.fn().mockResolvedValueOnce(resolution).mockResolvedValue('unpaid');
+    const emitEnterprise = jest.fn().mockResolvedValue(undefined);
+    const acquireLock = jest.fn().mockResolvedValue(true);
+    const releaseLock = jest.fn().mockResolvedValue(true);
+    const scheduler = new VideoAppointmentSchedulerService(
+      databaseService as unknown as Deps[0],
+      { log: jest.fn().mockResolvedValue(undefined) } as unknown as Deps[1],
+      {} as unknown as Deps[2],
+      {} as unknown as Deps[3],
+      { updateStatus } as unknown as Deps[4],
+      { acquireLock, releaseLock } as unknown as Deps[5],
+      { emitEnterprise } as unknown as Deps[6],
+      { resolveLapsedAppointmentPayment: resolveLapsed } as unknown as Deps[7]
+    );
+    return {
+      scheduler,
+      updateStatus,
+      paymentUpdateMany,
+      paymentCount,
+      resolveLapsed,
+      emitEnterprise,
+      acquireLock,
+      releaseLock,
+    };
+  }
+
+  beforeEach(() => {
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+
+  it.each(['open', 'paid', 'retry'])(
+    'leaves the booking alone when the gateway answer is %s',
+    async resolution => {
+      const { scheduler, updateStatus, paymentUpdateMany } = createSweep(resolution);
+
+      await scheduler.handleExpiredPaymentWindows();
+
+      expect(updateStatus).not.toHaveBeenCalled();
+      expect(paymentUpdateMany).not.toHaveBeenCalled();
+    }
+  );
+
+  it('expires an unpaid booking and its open attempts, including unlinked retry payments', async () => {
+    const { scheduler, updateStatus, paymentUpdateMany } = createSweep('unpaid');
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    const where = (paymentUpdateMany.mock.calls[0]?.[0] as { where: Record<string, unknown> })
+      .where;
+    expect(where).toMatchObject({ clinicId: 'clinic-1', status: 'PENDING' });
+    expect(JSON.stringify(where['OR'])).toContain('invoice');
+    expect(updateStatus).toHaveBeenCalledWith(
+      'appt-1',
+      expect.objectContaining({ status: 'EXPIRED' }),
+      'system',
+      'clinic-1',
+      'SYSTEM'
+    );
+  });
+
+  it('does not expire a booking that a payment completed meanwhile', async () => {
+    const { scheduler, updateStatus, paymentCount } = createSweep('unpaid');
+    paymentCount.mockResolvedValue(1);
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    expect(updateStatus).not.toHaveBeenCalled();
+  });
+
+  it('re-confirms a booking paid while it was being expired, without announcing the expiry', async () => {
+    const { scheduler, updateStatus, resolveLapsed, emitEnterprise } = createSweep('unpaid');
+    resolveLapsed.mockReset();
+    resolveLapsed.mockResolvedValueOnce('unpaid').mockResolvedValueOnce('paid');
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    expect(updateStatus).toHaveBeenCalledTimes(1);
+    expect(resolveLapsed).toHaveBeenCalledTimes(2);
+    expect(emitEnterprise).not.toHaveBeenCalled();
+  });
+
+  it('expires a booking whose late payment was refused, with the refund reason', async () => {
+    const { scheduler, updateStatus, paymentCount, resolveLapsed } = createSweep('late');
+    // The refused payment is COMPLETED: it must not hold the booking back.
+    paymentCount.mockResolvedValue(1);
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    expect(updateStatus).toHaveBeenCalledWith(
+      'appt-1',
+      expect.objectContaining({
+        status: 'EXPIRED',
+        reason: expect.stringContaining('flagged for refund') as unknown as string,
+      }),
+      'system',
+      'clinic-1',
+      'SYSTEM'
+    );
+    // Settled already: no second gateway question after the expiry.
+    expect(resolveLapsed).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces the expiry when nothing was paid meanwhile', async () => {
+    const { scheduler, emitEnterprise } = createSweep('unpaid');
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    expect(emitEnterprise).toHaveBeenCalledWith(
+      'appointment.expired',
+      expect.objectContaining({ payload: { appointmentId: 'appt-1' } })
+    );
+  });
+
+  it('skips a booking another run is still sweeping, and releases its own lock', async () => {
+    const busy = createSweep('unpaid');
+    busy.acquireLock.mockResolvedValue(false);
+
+    await busy.scheduler.handleExpiredPaymentWindows();
+
+    expect(busy.resolveLapsed).not.toHaveBeenCalled();
+    expect(busy.updateStatus).not.toHaveBeenCalled();
+
+    const free = createSweep('unpaid');
+    await free.scheduler.handleExpiredPaymentWindows();
+
+    const [lockKey, , token] = free.acquireLock.mock.calls[0] as [string, number, string];
+    expect(lockKey).toBe('video:payment-window-sweep:appt-1');
+    expect(free.releaseLock).toHaveBeenCalledWith(lockKey, token);
+  });
+});

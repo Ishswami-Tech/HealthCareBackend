@@ -46,6 +46,7 @@ import { scopeInvalidationTags } from '@infrastructure/cache/utils/tag-scope.uti
 import {
   BoundedIdSet,
   CACHE_INVALIDATION_CHANNEL,
+  type CacheInvalidationScope,
   buildInvalidationMessage,
   l1ActionFor,
   parseInvalidationMessage,
@@ -279,6 +280,9 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     if (message && !this.seenInvalidationIds.add(message.id)) return;
     if (message?.scope === 'tag' && typeof message.value === 'string') {
       this.notifyTagInvalidated(message.value);
+    } else if (message?.scope === 'tag' && message.value !== undefined) {
+      // A coalesced broadcast: every tag invalidated in one tick of the publisher.
+      for (const tag of message.value) this.notifyTagInvalidated(tag);
     } else if (message?.scope === 'clear' || message?.scope === 'pattern') {
       this.notifyTagInvalidated(null);
     }
@@ -306,33 +310,102 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Invalidations made in the same tick, waiting to be broadcast as one message per kind (see
+   * flushCacheInvalidations). One request that invalidated 51 tags used to publish 51 messages
+   * (Temps N+1 detection, 2026-12-06).
+   */
+  private pendingInvalidation: {
+    keys: Set<string>;
+    tags: Set<string>;
+    clear: boolean;
+    flushed: Promise<void>;
+  } | null = null;
+
   private async broadcastCacheInvalidation(
     scope: 'key' | 'keys' | 'pattern' | 'tag' | 'clear',
     value?: string | string[]
   ): Promise<void> {
     // Key deletes drop the local L1 copy here (tag / pattern / clear callers clear L1 themselves);
     // the publisher ignores its own message.
+    const values = typeof value === 'string' ? [value] : (value ?? []);
     if (this.enableL1 && this.l1CacheService && (scope === 'key' || scope === 'keys')) {
-      for (const key of typeof value === 'string' ? [value] : (value ?? [])) {
+      for (const key of values) {
         this.l1CacheService.delete(key);
       }
     }
-    try {
-      await this.publish(
-        CACHE_INVALIDATION_CHANNEL,
-        buildInvalidationMessage(randomUUID(), this.cacheProcessId, scope, value)
-      );
-    } catch (error) {
-      await this.loggingService.log(
-        LogType.CACHE,
-        LogLevel.WARN,
-        'Failed to broadcast cache invalidation',
-        'CacheService',
-        {
-          scope,
-          error: error instanceof Error ? error.message : String(error),
-        }
-      );
+
+    if (!this.pendingInvalidation) {
+      const pending = {
+        keys: new Set<string>(),
+        tags: new Set<string>(),
+        clear: false,
+        flushed: Promise.resolve(),
+      };
+      pending.flushed = new Promise<void>(resolve => {
+        setImmediate(() => {
+          this.pendingInvalidation = null;
+          void this.flushCacheInvalidations(pending).finally(resolve);
+        });
+      });
+      this.pendingInvalidation = pending;
+    }
+    const pending = this.pendingInvalidation;
+    if (scope === 'key' || scope === 'keys') {
+      for (const key of values) pending.keys.add(key);
+    } else if (scope === 'tag') {
+      for (const tag of values) pending.tags.add(tag);
+    } else {
+      // pattern / clear: receivers clear their whole L1 and every tag listener for these anyway.
+      pending.clear = true;
+    }
+    await pending.flushed;
+  }
+
+  /**
+   * Publishes one tick's invalidations: a single `clear` when any pattern / clear was queued
+   * (it supersedes the rest), otherwise at most one `key(s)` message and one `tag` message
+   * (a string for one tag, an array for several; a receiver that predates arrays clears its
+   * whole L1 for it, which is the safe default).
+   */
+  private async flushCacheInvalidations(pending: {
+    keys: Set<string>;
+    tags: Set<string>;
+    clear: boolean;
+  }): Promise<void> {
+    const messages: Array<{ scope: CacheInvalidationScope; value?: string | string[] }> = [];
+    if (pending.clear) {
+      messages.push({ scope: 'clear' });
+    } else {
+      const keys = [...pending.keys];
+      const tags = [...pending.tags];
+      const [onlyKey] = keys;
+      const [onlyTag] = tags;
+      if (keys.length === 1 && onlyKey !== undefined)
+        messages.push({ scope: 'key', value: onlyKey });
+      else if (keys.length > 1) messages.push({ scope: 'keys', value: keys });
+      if (tags.length === 1 && onlyTag !== undefined)
+        messages.push({ scope: 'tag', value: onlyTag });
+      else if (tags.length > 1) messages.push({ scope: 'tag', value: tags });
+    }
+    for (const message of messages) {
+      try {
+        await this.publish(
+          CACHE_INVALIDATION_CHANNEL,
+          buildInvalidationMessage(randomUUID(), this.cacheProcessId, message.scope, message.value)
+        );
+      } catch (error) {
+        await this.loggingService.log(
+          LogType.CACHE,
+          LogLevel.WARN,
+          'Failed to broadcast cache invalidation',
+          'CacheService',
+          {
+            scope: message.scope,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        );
+      }
     }
   }
 
@@ -735,10 +808,10 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     // unconditionally here is safe for every caller of get().
     const populateL1 = useL1;
     // Fetch the entry's remaining TTL concurrently with its value, to cap the L1 copy below.
-    const [rawL2Value, remainingTtl] = await Promise.all([
-      this.cacheRepository.get<T>(key),
-      populateL1 ? this.cacheRepository.getTTL(key).catch(() => -1) : Promise.resolve(-1),
-    ]);
+    // One round trip for both (pipelined GET + TTL), not two per L1 miss.
+    const { value: rawL2Value, ttl: remainingTtl } = populateL1
+      ? await this.cacheRepository.getWithTTL<T>(key)
+      : { value: await this.cacheRepository.get<T>(key), ttl: -1 };
     // Same for SWR: cache() stores an SWR entry as an envelope ({ data, timestamp, __swr }), and
     // get() returns the value inside, so a get() after a cache() returns what cache() returned
     // (and the L1 copy below holds the value, not the envelope).

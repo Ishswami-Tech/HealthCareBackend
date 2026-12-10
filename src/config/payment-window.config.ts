@@ -48,6 +48,32 @@ export function getProviderOrderExpiry(openedAt: Date = new Date()): Date {
   );
 }
 
+/**
+ * The provider expiry of an order that belongs to a booking with its own payment window (a
+ * VIDEO_CALL booking's `paymentExpiresAt`): the provider stops accepting a payment when that
+ * window (+ buffer) is over, not a full window after the order was opened. A retry order opened
+ * late in the window would otherwise stay payable long after the booking expired (2026-12-10:
+ * booking window 10:14, retry order open until 10:31). Cashfree refuses an expiry less than
+ * PROVIDER_MIN_ORDER_EXPIRY_MINUTES ahead, so the result never goes below
+ * `now + minimum + buffer`; inside that floor the order-creation refusal after the window, the
+ * expiry sweep's order check and the late-payment confirmation are what keep the booking right.
+ * Without a window end this is getProviderOrderExpiry(now).
+ */
+export function getBookingOrderExpiry(
+  windowEnd: Date | null | undefined,
+  now: Date = new Date()
+): Date {
+  if (!(windowEnd instanceof Date) || Number.isNaN(windowEnd.getTime())) {
+    return getProviderOrderExpiry(now);
+  }
+  const bookingExpiry = windowEnd.getTime() + PROVIDER_EXPIRY_BUFFER_SECONDS * 1000;
+  const providerFloor =
+    now.getTime() +
+    PROVIDER_MIN_ORDER_EXPIRY_MINUTES * 60_000 +
+    PROVIDER_EXPIRY_BUFFER_SECONDS * 1000;
+  return new Date(Math.max(bookingExpiry, providerFloor));
+}
+
 /** ISO 8601 in IST (`2026-10-21T23:10:00+05:30`), the format Cashfree documents. */
 export function toIstIsoString(date: Date): string {
   const shifted = new Date(date.getTime() + 330 * 60_000);

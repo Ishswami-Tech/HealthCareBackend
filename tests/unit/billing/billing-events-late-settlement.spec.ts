@@ -142,30 +142,26 @@ function emittedEvents(eventService: { emit: jest.Mock }, name: string): unknown
 
 describe('BillingEventsListener.handlePaymentCompleted - late settlement', () => {
   describe('appointments still in the booking flow are confirmed', () => {
-    it('moves PENDING to SCHEDULED then CONFIRMED with writes conditional on the prior status', async () => {
+    it('confirms a PENDING appointment in one write, conditional on the prior status', async () => {
+      // 2026-12-10: a paid booking reads CONFIRMED, never SCHEDULED. The re-read after the write
+      // sees CONFIRMED, so no second step follows.
       const { listener, writes, eventService } = setup([
         appointmentFixture({ status: 'PENDING' }),
-        appointmentFixture({ status: 'SCHEDULED' }),
+        appointmentFixture({ status: 'CONFIRMED' }),
       ]);
 
       await listener.handlePaymentCompleted(paymentCompletedEvent());
 
-      expect(writes).toHaveLength(2);
-      // Step 1: PENDING -> SCHEDULED, only if the row is still PENDING/SCHEDULED, in its clinic.
+      expect(writes).toHaveLength(1);
+      // Only if the row is still in the booking flow, in its clinic.
       expect(writes[0]?.where).toMatchObject({ id: APPOINTMENT_ID, clinicId: CLINIC_ID });
       expect([...((writes[0]?.where['status'] as { in: string[] }).in ?? [])].sort()).toEqual([
         'FOLLOW_UP_SCHEDULED',
         'PENDING',
         'SCHEDULED',
       ]);
-      expect(writes[0]?.data).toMatchObject({ status: 'SCHEDULED', paymentExpiresAt: null });
-      // Step 2: SCHEDULED -> CONFIRMED, only if the row is still SCHEDULED.
-      expect(writes[1]?.where).toEqual({
-        id: APPOINTMENT_ID,
-        clinicId: CLINIC_ID,
-        status: 'SCHEDULED',
-      });
-      expect(writes[1]?.data['status']).toBe('CONFIRMED');
+      expect(writes[0]?.data).toMatchObject({ status: 'CONFIRMED', paymentExpiresAt: null });
+      expect(writes[0]?.data['confirmationExpiresAt']).toBeInstanceOf(Date);
       expect(emittedEvents(eventService, 'billing.payment.late_settlement')).toHaveLength(0);
       expect(emittedEvents(eventService, 'appointment.confirmed')).toHaveLength(1);
     });

@@ -38,7 +38,12 @@ function serviceOver(provider: ReturnType<typeof inMemoryProvider>) {
     enableL1: true,
     l1TTL: 300,
     l1CacheService: { get: jest.fn().mockReturnValue(null), set: l1Set },
-    cacheRepository: { get: provider.get, getTTL: jest.fn().mockResolvedValue(-1) },
+    cacheRepository: {
+      get: provider.get,
+      getTTL: jest.fn().mockResolvedValue(-1),
+      // The repository's one-round-trip read (pipelined GET + TTL).
+      getWithTTL: async (key: string) => ({ value: await provider.get(key), ttl: -1 }),
+    },
   });
   return { service, l1Set };
 }

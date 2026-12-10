@@ -22,7 +22,15 @@ function serviceWith(l1Value: unknown, l2Value: unknown) {
     enableL1: true,
     l1TTL: 300,
     l1CacheService: { get: l1Get, set: l1Set },
-    cacheRepository: { get: l2Get, getTTL },
+    cacheRepository: {
+      get: l2Get,
+      getTTL,
+      // The repository's one-round-trip read (pipelined GET + TTL), built from the same mocks.
+      getWithTTL: async (key: string) => ({
+        value: await l2Get(key),
+        ttl: await getTTL(key).catch(() => -1),
+      }),
+    },
   });
   return { service, l1Get, l1Set, l2Get, getTTL };
 }

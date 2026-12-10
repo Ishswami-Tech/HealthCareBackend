@@ -31,7 +31,7 @@ import type {
 } from '@core/types/payment.types';
 import * as crypto from 'crypto';
 import {
-  getProviderOrderExpiry,
+  getBookingOrderExpiry,
   MIN_RESUMABLE_ORDER_SECONDS,
   toIstIsoString,
 } from '@config/payment-window.config';
@@ -562,9 +562,10 @@ export class CashfreePaymentAdapter extends BasePaymentAdapter {
       const amountInUnits = options.amount / 100;
       const orderId =
         options.orderId || `order_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-      // The app-wide payment window: Cashfree itself stops accepting a payment after it, so a
-      // late payment can never land on a checkout the backend has already expired.
-      const orderExpiryTime = toIstIsoString(getProviderOrderExpiry());
+      // The booking's own payment window when it has one (else the app-wide window): Cashfree
+      // itself stops accepting a payment after it, so a retry order cannot stay payable long
+      // after the booking expired.
+      const orderExpiryTime = toIstIsoString(getBookingOrderExpiry(options.paymentWindowEndsAt));
       // The expiry is part of the key: a repeated create for the same order id with a new expiry
       // is a NEW request (Cashfree answers 409 and the existing order is fetched below), never a
       // replay with a different body (which Cashfree rejects with 422).

@@ -37,6 +37,16 @@ const TAG_SET_TTL_PADDING_SECONDS = 60;
 /**
  * Cache repository implementation
  */
+/** A raw cached string as the providers' get() returns it: parsed JSON, else the string itself. */
+function parseCachedValue<T>(raw: string | null | undefined): T | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return raw as T;
+  }
+}
+
 @Injectable()
 export class CacheRepository implements ICacheRepository {
   private cacheProvider: ICacheProvider | undefined;
@@ -231,6 +241,38 @@ export class CacheRepository implements ICacheRepository {
   }
 
   /**
+   * The value and its remaining TTL in ONE round trip (a pipelined GET + TTL), for the read path
+   * that caps the L1 copy at the entry's remaining life. Reading them as two commands made every
+   * L1 miss two round trips (Temps flagged the per-key TTL as an N+1 pattern, 2026-12-06).
+   * Falls back to two calls when the provider has no pipeline or the pipeline fails.
+   */
+  async getWithTTL<T>(key: string): Promise<{ value: T | null; ttl: number }> {
+    const versionedKey = this.versioningService.versionKey(key);
+    const provider = this.getCacheProvider();
+    const pipelined = provider as Partial<Pick<IAdvancedCacheProvider, 'multi'>>;
+    if (typeof pipelined.multi === 'function') {
+      const results = await pipelined
+        .multi([
+          { command: 'get', args: [versionedKey] },
+          { command: 'ttl', args: [versionedKey] },
+        ])
+        .catch(() => null);
+      const [getResult, ttlResult] = results ?? [];
+      if (getResult && ttlResult && !getResult[0] && !ttlResult[0]) {
+        return {
+          value: parseCachedValue<T>(getResult[1] as string | null),
+          ttl: typeof ttlResult[1] === 'number' ? ttlResult[1] : -1,
+        };
+      }
+    }
+    const [value, ttl] = await Promise.all([
+      provider.get<T>(versionedKey),
+      provider.ttl(versionedKey).catch(() => -1),
+    ]);
+    return { value, ttl };
+  }
+
+  /**
    * Set cached value
    */
   async set<T>(key: string, value: T, options: CacheOperationOptions = {}): Promise<void> {
@@ -329,15 +371,45 @@ export class CacheRepository implements ICacheRepository {
   async invalidateByTags(tags: readonly string[]): Promise<number> {
     let total = 0;
     const provider = this.getAdvancedCacheProvider();
-    for (const tag of new Set(tags)) {
-      total += await this.invalidateTag(provider, tag);
+    const uniqueTags = [...new Set(tags)];
+    // Every tag set is read in one pipelined round trip instead of one SMEMBERS per tag.
+    const membersByTag = await this.readTagMembers(provider, uniqueTags);
+    for (const tag of uniqueTags) {
+      total += await this.invalidateTag(provider, tag, membersByTag.get(tag));
     }
     return total;
   }
 
-  private async invalidateTag(provider: IAdvancedCacheProvider, tag: string): Promise<number> {
+  /** The members of each tag's index set, read in one pipeline (missing entries: read singly). */
+  private async readTagMembers(
+    provider: IAdvancedCacheProvider,
+    tags: readonly string[]
+  ): Promise<Map<string, string[]>> {
+    const membersByTag = new Map<string, string[]>();
+    if (tags.length < 2 || typeof provider.multi !== 'function') return membersByTag;
+    const results = await provider
+      .multi(tags.map(tag => ({ command: 'smembers', args: [this.getTagIndexKey(tag)] })))
+      .catch(() => null);
+    if (!results) return membersByTag;
+    tags.forEach((tag, index) => {
+      const result = results[index];
+      if (result && !result[0] && Array.isArray(result[1])) {
+        membersByTag.set(
+          tag,
+          (result[1] as readonly string[]).filter(member => typeof member === 'string')
+        );
+      }
+    });
+    return membersByTag;
+  }
+
+  private async invalidateTag(
+    provider: IAdvancedCacheProvider,
+    tag: string,
+    prefetchedMembers?: string[]
+  ): Promise<number> {
     const tagKey = this.getTagIndexKey(tag);
-    const members = await provider.sMembers(tagKey);
+    const members = prefetchedMembers ?? (await provider.sMembers(tagKey));
     const protectedMembers = members.filter(isProtectedKey);
     if (protectedMembers.length > 0) {
       // Never delete security state through a tag; drop the stale index entries instead.

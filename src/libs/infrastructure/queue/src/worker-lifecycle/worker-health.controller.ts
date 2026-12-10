@@ -15,12 +15,16 @@ import {
  * verdict as the container healthcheck (`worker-bootstrap.js --healthcheck`), from the heartbeat
  * the running worker writes: Redis/Dragonfly and database pings, at least one BullMQ worker
  * running, not shutting down. 200 when healthy, 503 with the reasons otherwise.
+ *
+ * Also served on `/`: the worker's managed Temps uptime monitor checks the root path, which
+ * answered 404, so the worker showed "Degraded" with incidents that never resolved
+ * (2026-12-06). The root now carries the same real health verdict.
  */
 @Controller()
 export class WorkerHealthController {
   constructor(private readonly configService: ConfigService) {}
 
-  @Get('health')
+  @Get(['', 'health'])
   @Public()
   getHealth(@Res() reply: FastifyReply): void {
     const now = Date.now();

@@ -137,3 +137,28 @@ export function invoicePaymentExpiresAt(
     .map(payment => attemptExpiresAt(payment, windowMs).getTime());
   return ends.length > 0 ? new Date(Math.max(...ends)) : null;
 }
+
+/**
+ * What the patient is told when a booking's time to pay is over: no new payment order or attempt
+ * is opened for it, they book again (2026-12-10: a retry order opened a second after the window
+ * was paid after the booking had expired).
+ */
+export const PAYMENT_TIME_RAN_OUT_MESSAGE =
+  'The time to pay for this appointment ran out. Please book a new appointment.';
+
+/**
+ * A booking whose own payment window is over takes no new payment attempt: it is EXPIRED, or
+ * its `paymentExpiresAt` has passed. The expiry sweep only expires a booking once the window AND
+ * the provider buffer are over, so an order can never be opened after the sweep asked the gateway
+ * (the sweep also skips a booking while one of its orders is still open at the gateway).
+ */
+export function isBookingPaymentWindowClosed(
+  appointment: { status?: string | null; paymentExpiresAt?: Date | string | null },
+  now: Date = new Date()
+): boolean {
+  if (String(appointment.status ?? '').toUpperCase() === 'EXPIRED') {
+    return true;
+  }
+  const expiresAt = validDate(appointment.paymentExpiresAt);
+  return expiresAt !== null && expiresAt.getTime() <= now.getTime();
+}

@@ -318,6 +318,29 @@ export type SettlementReviewReason = SettlementAnomalyReason;
 /** What the clinic has to do about a late settlement (it is never decided automatically). */
 export const LATE_SETTLEMENT_REQUIRED_ACTION = 'REFUND_OR_REBOOK';
 
+/**
+ * Prisma `where` for every payment of a booking: the one holding its Payment.appointmentId link
+ * and every attempt on an invoice of that appointment (invoice column or metadata). A retry
+ * order's payment is created without the link (2026-12-10). Callers add their clinic scope.
+ */
+export function bookingPaymentsWhere(appointmentId: string): JsonRecord {
+  return {
+    OR: [
+      { appointmentId },
+      {
+        invoice: {
+          is: {
+            OR: [
+              { appointmentId },
+              { metadata: { path: ['appointmentId'], equals: appointmentId } },
+            ],
+          },
+        },
+      },
+    ],
+  };
+}
+
 export const SETTLEMENT_REVIEW_METADATA_KEY = 'settlementReview';
 const SETTLEMENT_REVIEW_SETTLEMENTS_LIMIT = 10;
 
@@ -346,6 +369,18 @@ export function isPersistedAnomaly(
 
 export function hasSettlementReview(metadata: unknown): boolean {
   return asJsonRecord(asJsonRecord(metadata)?.[SETTLEMENT_REVIEW_METADATA_KEY]) !== null;
+}
+
+/**
+ * The payment was flagged LATE_SETTLEMENT: collected after its booking could no longer take it
+ * (slot given away, visit time over), so it is held for refund / rebook and never applied to
+ * that booking.
+ */
+export function isLateSettlementFlagged(metadata: unknown): boolean {
+  return (
+    asJsonRecord(asJsonRecord(metadata)?.[SETTLEMENT_REVIEW_METADATA_KEY])?.['reason'] ===
+    'LATE_SETTLEMENT'
+  );
 }
 
 /**
@@ -441,4 +476,111 @@ export function buildLateSettlementMetadata(
       ...(entry.amount !== undefined ? { amount: entry.amount } : {}),
     },
   };
+}
+
+/**
+ * Confirming a booking from a payment the gateway confirmed ("any payment received confirms the
+ * booking", 2026-12-10). The decision taken inside the confirmation transaction, from the fresh
+ * appointment row:
+ *  - confirm: a booking still waiting for its payment (PENDING / SCHEDULED / FOLLOW_UP_SCHEDULED),
+ *    also after its payment window passed, and a VIDEO_CALL the expiry sweep had already EXPIRED
+ *    for non-payment, as long as its slot is still free and not over;
+ *  - already-confirmed: nothing to do;
+ *  - slot-taken / slot-passed: the booking had released its slot (EXPIRED) and another booking now
+ *    holds it, or the visit's time is over: the booking stays as it is and the payment is flagged
+ *    LATE_SETTLEMENT (REFUND_OR_REBOOK) for the clinic;
+ *  - not-payable: cancelled, completed, no-show or another state a payment never revives.
+ * A manual (staff) reconciliation confirms anything not CANCELLED / COMPLETED, without the slot
+ * checks: the staff member has looked at the booking.
+ */
+export type PaidConfirmationOutcome =
+  'confirmed' | 'already-confirmed' | 'not-payable' | 'slot-taken' | 'slot-passed' | 'missing';
+
+/** Statuses a completed payment advances to CONFIRMED (shared with BillingEventsListener). */
+export const PAYMENT_CONFIRMABLE_STATUSES: readonly string[] = [
+  'PENDING',
+  'SCHEDULED',
+  'FOLLOW_UP_SCHEDULED',
+];
+
+export interface PaidConfirmationRow {
+  status: string | null;
+  type: string | null;
+  date?: Date | string | null;
+  time?: string | null;
+  paymentExpiresAt?: Date | string | null;
+}
+
+/** Whether the slot rules apply: the booking released its slot, or its payment came in late. */
+export function needsSlotCheckForPaidConfirmation(row: PaidConfirmationRow, now: Date): boolean {
+  if (String(row.status ?? '').toUpperCase() === 'EXPIRED') {
+    return true;
+  }
+  const expiresAt =
+    row.paymentExpiresAt instanceof Date
+      ? row.paymentExpiresAt
+      : row.paymentExpiresAt
+        ? new Date(row.paymentExpiresAt)
+        : null;
+  return Boolean(expiresAt && Number.isFinite(expiresAt.getTime()) && expiresAt <= now);
+}
+
+export function decidePaidConfirmation(
+  row: PaidConfirmationRow | null,
+  args: { manual: boolean; now: Date; slotTaken: boolean }
+): PaidConfirmationOutcome {
+  if (!row) {
+    return 'missing';
+  }
+  const status = String(row.status ?? '').toUpperCase();
+  if (status === 'CONFIRMED') {
+    return 'already-confirmed';
+  }
+  if (args.manual) {
+    return status === 'CANCELLED' || status === 'COMPLETED' ? 'not-payable' : 'confirmed';
+  }
+  const revivable = status === 'EXPIRED' && String(row.type ?? '').toUpperCase() === 'VIDEO_CALL';
+  if (!PAYMENT_CONFIRMABLE_STATUSES.includes(status) && !revivable) {
+    return 'not-payable';
+  }
+  if (needsSlotCheckForPaidConfirmation(row, args.now)) {
+    // The visit's own active window (start + video active window) is over: nothing to confirm.
+    const visitEnds = computeConfirmationExpiresAt(row);
+    if (visitEnds && visitEnds.getTime() <= args.now.getTime()) {
+      return 'slot-passed';
+    }
+    if (args.slotTaken) {
+      return 'slot-taken';
+    }
+  }
+  return 'confirmed';
+}
+
+/** Invoice metadata keys a system void writes; a booking confirmed by a late payment drops them. */
+export const INVOICE_VOID_METADATA_KEYS: readonly string[] = ['voidReason', 'voidedAt'];
+
+/** The invoice metadata without its void notes, or null when it has none. */
+export function withoutVoidNotes(metadata: unknown): JsonRecord | null {
+  const current = asJsonRecord(metadata);
+  if (!current || !INVOICE_VOID_METADATA_KEYS.some(key => key in current)) {
+    return null;
+  }
+  return Object.fromEntries(
+    Object.entries(current).filter(([key]) => !INVOICE_VOID_METADATA_KEYS.includes(key))
+  );
+}
+
+/** The appointment an invoice belongs to: the column, else the id kept in its metadata. */
+export function invoiceAppointmentId(
+  invoice: { appointmentId?: string | null; metadata?: unknown } | null | undefined
+): string | null {
+  if (!invoice) {
+    return null;
+  }
+  const column = typeof invoice.appointmentId === 'string' ? invoice.appointmentId.trim() : '';
+  if (column) {
+    return column;
+  }
+  const fromMetadata = asJsonRecord(invoice.metadata)?.['appointmentId'];
+  return typeof fromMetadata === 'string' && fromMetadata.trim() ? fromMetadata.trim() : null;
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Injectable, Logger, Inject, forwardRef } from '@nestjs/common';
 import {
   SCHEDULED_TASK_DEFAULT_TZ,
@@ -30,7 +31,9 @@ import {
 } from '@services/video/video-consultation-tracker.service';
 import { AppointmentsService } from '@services/appointments/appointments.service';
 import { BillingService } from '@services/billing/billing.service';
+import { bookingPaymentsWhere } from '@services/billing/billing-payment-finalisation.util';
 import { CacheService } from '@infrastructure/cache/cache.service';
+import { mapWithConcurrency, withTimeout } from '@utils/async-bounds.util';
 import { parseIstDateTime, formatDateTimeInIST } from '../../../../libs/utils/date-time.util';
 
 /** Represents the join-status of both parties for a single appointment */
@@ -69,6 +72,18 @@ interface OpenVideoVisitRow {
 
 /** Event sent to the doctor while a started video visit is still waiting to be completed */
 export const VIDEO_COMPLETION_PENDING_EVENT = 'video.consultation.completion_pending';
+
+/** Lapsed VIDEO_CALL bookings checked with the gateway at the same time in one sweep run. */
+const PAYMENT_WINDOW_SWEEP_CONCURRENCY = 5;
+
+/** One booking of the sweep (gateway checks included) may take at most this long. */
+const PAYMENT_WINDOW_SWEEP_ROW_TIMEOUT_MS = 30_000;
+
+/**
+ * A booking is swept by one run at a time: a run that timed out on it keeps working in the
+ * background, so the next run skips the booking until that work ends (or this lock lapses).
+ */
+const PAYMENT_WINDOW_SWEEP_LOCK_TTL_SECONDS = 120;
 
 @Injectable()
 export class VideoAppointmentSchedulerService {
@@ -714,126 +729,209 @@ export class VideoAppointmentSchedulerService {
 
       if (!expired || expired.length === 0) return;
 
-      for (const row of expired) {
-        try {
-          // Ask the gateway first (same check as the invoice payment-window sweep): a payment
-          // whose callback was lost, or that was confirmed inside the provider buffer, is
-          // finalised and the booking confirmed instead of expired. When the gateway cannot be
-          // asked the booking is retried next run (expired anyway once far past its window).
-          const resolution = await this.billingService.resolveLapsedAppointmentPayment({
-            clinicId: row.clinicId,
-            appointmentId: row.id,
-            paymentExpiresAt: row.paymentExpiresAt ?? now,
-            now,
-          });
-          if (resolution !== 'unpaid') {
-            void this.loggingService.log(
-              LogType.BUSINESS,
-              resolution === 'paid' ? LogLevel.WARN : LogLevel.INFO,
-              resolution === 'paid'
-                ? `Video appointment ${row.id} was paid at the gateway: confirmed, not expired`
-                : `Video appointment ${row.id} payment could not be verified with the gateway: retrying next run`,
-              'VideoAppointmentSchedulerService.handleExpiredPaymentWindows',
-              { appointmentId: row.id, clinicId: row.clinicId, resolution }
-            );
-            continue;
-          }
-
-          // Update the linked Payment row BEFORE flipping the appointment to
-          // EXPIRED (not after). The two writes aren't in one DB transaction
-          // (updateStatus() below owns its own internal writes/events/cache
-          // invalidation and doesn't accept an external transaction client),
-          // so ordering is what makes this self-healing instead of racy:
-          // - If this Payment write fails, we throw before touching the
-          //   appointment, which stays PENDING and gets retried next tick.
-          // - If it succeeds but the appointment update below then fails,
-          //   the appointment also stays PENDING and gets retried next
-          //   tick — this same updateMany just no-ops then, since it's
-          //   scoped to status: PENDING and the Payment is already EXPIRED.
-          // Either way the Payment row can never end up permanently stuck
-          // at PENDING once its appointment has actually expired, which was
-          // the original bug (dashboards/ledgers showing "Pending" forever).
-          // The PENDING guard also means a payment that completed in a race
-          // right before this cron tick is never clobbered.
-          const completedMeanwhile = await this.databaseService.executeHealthcareWrite(
-            async client => {
-              const paymentClient = (
-                client as unknown as {
-                  payment: {
-                    updateMany: (args: {
-                      where: Record<string, unknown>;
-                      data: Record<string, unknown>;
-                    }) => Promise<{ count: number }>;
-                    count: (args: { where: Record<string, unknown> }) => Promise<number>;
-                  };
-                }
-              ).payment;
-              await paymentClient.updateMany({
-                where: { appointmentId: row.id, status: PaymentStatus.PENDING },
-                data: { status: PaymentStatus.EXPIRED },
-              });
-              // A payment completed between the gateway check and this write: leave the booking
-              // for the next run, which confirms it.
-              return paymentClient.count({
-                where: { appointmentId: row.id, status: PaymentStatus.COMPLETED },
-              });
-            },
-            this.buildSystemAudit()
-          );
-          if (completedMeanwhile > 0) {
-            continue;
-          }
-
-          await this.appointmentsService.updateStatus(
-            row.id,
-            {
-              // Auto-expiry of an unpaid payment window is logically an
-              // EXPIRED transition, not a cancellation — the user can no
-              // longer pay for this row. Setting status to CANCELLED here
-              // would show "Cancelled" in the UI instead of "Expired".
-              status: AppointmentStatus.EXPIRED,
-              reason: 'Payment window expired before payment was completed.',
-              notes: 'Auto-expired: patient did not complete payment in time.',
-            } as UpdateAppointmentStatusDto,
-            'system',
-            row.clinicId,
-            'SYSTEM'
-          );
-
-          // BillingEventsListener.handleAppointmentExpiredForBilling listens for
-          // this exact event to void the appointment's still-PENDING invoice.
-          // Without emitting it here, that listener never fires for this path,
-          // which is why invoices stayed stuck long after their Payment (above)
-          // and Appointment were already correctly marked EXPIRED.
-          await this.eventService.emitEnterprise('appointment.expired', {
-            eventId: `payment-window-expired-${row.id}-${Date.now()}`,
-            eventType: 'appointment.expired',
-            category: EventCategory.APPOINTMENT,
-            priority: EventPriority.HIGH,
-            timestamp: new Date().toISOString(),
-            source: 'VideoAppointmentSchedulerService',
-            version: '1.0.0',
-            clinicId: row.clinicId,
-            payload: { appointmentId: row.id },
-          } as EnterpriseEventPayload);
-
+      // Bounded: a few bookings at a time, each with a time limit, so one slow gateway answer
+      // cannot stall the whole run (a timed-out booking stays PENDING and is retried next run).
+      const results = await mapWithConcurrency(expired, PAYMENT_WINDOW_SWEEP_CONCURRENCY, row =>
+        withTimeout(
+          this.sweepLapsedVideoBooking(row, now),
+          PAYMENT_WINDOW_SWEEP_ROW_TIMEOUT_MS,
+          `Payment-window sweep of appointment ${row.id}`
+        )
+      );
+      results.forEach((result, index) => {
+        if ('error' in result) {
           void this.loggingService.log(
-            LogType.BUSINESS,
-            LogLevel.WARN,
-            `Auto-cancelled video appointment ${row.id} — payment window expired`,
+            LogType.ERROR,
+            LogLevel.ERROR,
+            `Failed to auto-expire video appointment ${expired[index]?.id ?? 'unknown'}: ${result.error.message}`,
             'VideoAppointmentSchedulerService.handleExpiredPaymentWindows',
-            { appointmentId: row.id, paymentExpiresAt: row.paymentExpiresAt }
-          );
-        } catch (innerError) {
-          this.logger.error(
-            `Failed to auto-cancel expired video appointment ${row.id}`,
-            innerError instanceof Error ? innerError.stack : String(innerError)
+            { appointmentId: expired[index]?.id, stack: result.error.stack }
           );
         }
-      }
+      });
     } catch (error) {
-      this.logger.error('Error handling expired payment windows', error);
+      void this.loggingService.log(
+        LogType.ERROR,
+        LogLevel.ERROR,
+        `Error handling expired payment windows: ${error instanceof Error ? error.message : String(error)}`,
+        'VideoAppointmentSchedulerService.handleExpiredPaymentWindows',
+        { stack: error instanceof Error ? error.stack : undefined }
+      );
     }
+  }
+
+  /** One booking of the sweep, under its per-booking lock (skipped while another run holds it). */
+  private async sweepLapsedVideoBooking(
+    row: { id: string; clinicId: string; paymentExpiresAt: Date | null },
+    now: Date
+  ): Promise<void> {
+    const lockKey = `video:payment-window-sweep:${row.id}`;
+    const lockToken = randomUUID();
+    if (
+      !(await this.cacheService.acquireLock(
+        lockKey,
+        PAYMENT_WINDOW_SWEEP_LOCK_TTL_SECONDS,
+        lockToken
+      ))
+    ) {
+      return;
+    }
+    try {
+      await this.expireLapsedVideoBooking(row, now);
+    } finally {
+      await this.cacheService.releaseLock(lockKey, lockToken);
+    }
+  }
+
+  /**
+   * One lapsed PENDING VIDEO_CALL booking: asked with the gateway first (every payment of the
+   * booking, the retry orders on its invoice included). A booking with an order still ACTIVE at
+   * the gateway is left for a later run; a paid one is confirmed; otherwise it is expired.
+   */
+  private async expireLapsedVideoBooking(
+    row: { id: string; clinicId: string; paymentExpiresAt: Date | null },
+    now: Date
+  ): Promise<void> {
+    // Ask the gateway first (same check as the invoice payment-window sweep): a payment
+    // whose callback was lost, or that was confirmed inside the provider buffer, is
+    // finalised and the booking confirmed instead of expired. When the gateway cannot be
+    // asked the booking is retried next run (expired anyway once far past its window).
+    const resolution = await this.billingService.resolveLapsedAppointmentPayment({
+      clinicId: row.clinicId,
+      appointmentId: row.id,
+      paymentExpiresAt: row.paymentExpiresAt ?? now,
+      now,
+    });
+    if (resolution === 'paid' || resolution === 'retry' || resolution === 'open') {
+      void this.loggingService.log(
+        LogType.BUSINESS,
+        resolution === 'paid' ? LogLevel.WARN : LogLevel.INFO,
+        resolution === 'paid'
+          ? `Video appointment ${row.id} was paid at the gateway: confirmed, not expired`
+          : resolution === 'open'
+            ? `Video appointment ${row.id} still has an open gateway order: retrying next run`
+            : `Video appointment ${row.id} payment could not be verified with the gateway: retrying next run`,
+        'VideoAppointmentSchedulerService.handleExpiredPaymentWindows',
+        { appointmentId: row.id, clinicId: row.clinicId, resolution }
+      );
+      return;
+    }
+
+    // Update the booking's open Payment rows BEFORE flipping the appointment to
+    // EXPIRED (not after). The two writes aren't in one DB transaction
+    // (updateStatus() below owns its own internal writes/events/cache
+    // invalidation and doesn't accept an external transaction client),
+    // so ordering is what makes this self-healing instead of racy:
+    // - If this Payment write fails, we throw before touching the
+    //   appointment, which stays PENDING and gets retried next tick.
+    // - If it succeeds but the appointment update below then fails,
+    //   the appointment also stays PENDING and gets retried next
+    //   tick — this same updateMany just no-ops then, since it's
+    //   scoped to status: PENDING and the Payment is already EXPIRED.
+    // The rows are the linked one AND every attempt on the booking's invoice: a retry
+    // order's payment carries no appointment link (2026-12-10). The PENDING guard also
+    // means a payment that completed in a race right before this tick is never clobbered,
+    // and a payment that completes later is still confirmed (or flagged) by the finaliser.
+    const bookingPayments = bookingPaymentsWhere(row.id);
+    const completedMeanwhile = await this.databaseService.executeHealthcareWrite(async client => {
+      const paymentClient = (
+        client as unknown as {
+          payment: {
+            updateMany: (args: {
+              where: Record<string, unknown>;
+              data: Record<string, unknown>;
+            }) => Promise<{ count: number }>;
+            count: (args: { where: Record<string, unknown> }) => Promise<number>;
+          };
+        }
+      ).payment;
+      await paymentClient.updateMany({
+        where: { clinicId: row.clinicId, status: PaymentStatus.PENDING, ...bookingPayments },
+        data: { status: PaymentStatus.EXPIRED },
+      });
+      // A payment completed between the gateway check and this write: leave the booking
+      // for the next run, which confirms it. ('late' means a completed payment the booking
+      // could not take: it was flagged for refund, the booking is expired regardless.)
+      if (resolution === 'late') {
+        return 0;
+      }
+      return paymentClient.count({
+        where: { clinicId: row.clinicId, status: PaymentStatus.COMPLETED, ...bookingPayments },
+      });
+    }, this.buildSystemAudit());
+    if (completedMeanwhile > 0) {
+      return;
+    }
+
+    await this.appointmentsService.updateStatus(
+      row.id,
+      {
+        // Auto-expiry of an unpaid payment window is logically an
+        // EXPIRED transition, not a cancellation — the user can no
+        // longer pay for this row. Setting status to CANCELLED here
+        // would show "Cancelled" in the UI instead of "Expired".
+        status: AppointmentStatus.EXPIRED,
+        reason:
+          resolution === 'late'
+            ? 'Payment received after the slot was no longer available; flagged for refund.'
+            : 'Payment window expired before payment was completed.',
+        notes:
+          resolution === 'late'
+            ? 'Auto-expired: late payment could not be applied (slot taken or visit time over).'
+            : 'Auto-expired: patient did not complete payment in time.',
+      } as UpdateAppointmentStatusDto,
+      'system',
+      row.clinicId,
+      'SYSTEM'
+    );
+
+    // A payment that completed after the check above and confirmed the booking before this
+    // expiry landed: ask again (database only, the open orders are closed now). The finaliser
+    // revives the EXPIRED booking when its slot is still free, so a paid booking never stays
+    // expired. ('late' was already settled above.)
+    if (resolution !== 'late') {
+      const settledMeanwhile = await this.billingService.resolveLapsedAppointmentPayment({
+        clinicId: row.clinicId,
+        appointmentId: row.id,
+        paymentExpiresAt: row.paymentExpiresAt ?? now,
+        now,
+      });
+      if (settledMeanwhile === 'paid') {
+        void this.loggingService.log(
+          LogType.BUSINESS,
+          LogLevel.WARN,
+          `Video appointment ${row.id} was paid while it was being expired: confirmed again`,
+          'VideoAppointmentSchedulerService.handleExpiredPaymentWindows',
+          { appointmentId: row.id, clinicId: row.clinicId }
+        );
+        return;
+      }
+    }
+
+    // BillingEventsListener.handleAppointmentExpiredForBilling listens for
+    // this exact event to void the appointment's still-PENDING invoice.
+    // Without emitting it here, that listener never fires for this path,
+    // which is why invoices stayed stuck long after their Payment (above)
+    // and Appointment were already correctly marked EXPIRED.
+    await this.eventService.emitEnterprise('appointment.expired', {
+      eventId: `payment-window-expired-${row.id}-${Date.now()}`,
+      eventType: 'appointment.expired',
+      category: EventCategory.APPOINTMENT,
+      priority: EventPriority.HIGH,
+      timestamp: new Date().toISOString(),
+      source: 'VideoAppointmentSchedulerService',
+      version: '1.0.0',
+      clinicId: row.clinicId,
+      payload: { appointmentId: row.id },
+    } as EnterpriseEventPayload);
+
+    void this.loggingService.log(
+      LogType.BUSINESS,
+      LogLevel.WARN,
+      `Auto-expired video appointment ${row.id} — payment window expired`,
+      'VideoAppointmentSchedulerService.handleExpiredPaymentWindows',
+      { appointmentId: row.id, paymentExpiresAt: row.paymentExpiresAt, resolution }
+    );
   }
 
   /** Builds the standard system audit object — single source of truth */

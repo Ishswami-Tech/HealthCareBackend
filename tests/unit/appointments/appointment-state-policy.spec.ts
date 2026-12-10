@@ -385,6 +385,23 @@ describe('isAppointmentPaid', () => {
     expect(isAppointmentPaid({ payment: [{ status: 'PENDING' }] })).toBe(false);
   });
 
+  it('a COMPLETED payment on the invoice counts when the linked payment is an expired attempt', () => {
+    // 2026-12-10: the retry order's payment had no appointment link; the patient paid but was
+    // told "Payment is required before joining".
+    expect(
+      isAppointmentPaid({
+        payment: { status: 'EXPIRED' },
+        invoicePayments: [{ status: 'COMPLETED' }],
+      })
+    ).toBe(true);
+    expect(
+      isAppointmentPaid({
+        payment: { status: 'EXPIRED' },
+        invoicePayments: [{ status: 'PENDING' }],
+      })
+    ).toBe(false);
+  });
+
   it('a visit covered by a subscription plan is comped', () => {
     expect(isAppointmentPaid({ subscriptionId: 'sub-1', isSubscriptionBased: true })).toBe(true);
     expect(isAppointmentPaid({ subscriptionId: 'sub-1', isSubscriptionBased: false })).toBe(false);

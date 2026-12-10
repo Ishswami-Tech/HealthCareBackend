@@ -104,4 +104,10 @@ describe('Worker GET /health', () => {
     expect(callHealth({ GIT_SHA: 'abc1234' }).body).toMatchObject({ gitSha: 'abc1234' });
     expect(callHealth().body).not.toHaveProperty('gitSha');
   });
+
+  it('answers on / as well, the path the managed Temps uptime monitor checks', () => {
+    const handler = WorkerHealthController.prototype.getHealth as unknown as object;
+    // Nest's route metadata (PATH_METADATA = 'path'): '' is the root of the worker's server.
+    expect(Reflect.getMetadata('path', handler)).toEqual(['', 'health']);
+  });
 });

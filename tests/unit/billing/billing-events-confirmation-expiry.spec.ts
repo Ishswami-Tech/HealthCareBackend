@@ -112,20 +112,21 @@ describe('BillingEventsListener.handlePaymentCompleted - confirmationExpiresAt',
     expect(updates[0]?.data).toEqual({ paymentExpiresAt: null });
   });
 
-  it('confirms a paid PENDING video visit with an expiry derived from its own start', async () => {
+  it('confirms a paid PENDING video visit in one step with an expiry derived from its own start', async () => {
     const pending = appointmentFixture({ status: 'PENDING' });
-    const scheduled = appointmentFixture({ status: 'SCHEDULED' });
-    const { listener, updates } = setup([pending, scheduled]);
+    const { listener, updates } = setup([pending, appointmentFixture({ status: 'CONFIRMED' })]);
 
     await listener.handlePaymentCompleted(paymentCompletedEvent());
 
-    expect(updates).toHaveLength(2);
-    expect(updates[0]?.data['status']).toBe('SCHEDULED');
-    expect(updates[0]?.data['paymentExpiresAt']).toBeNull();
-
-    const confirm = updates[1]?.data as { status: string; confirmationExpiresAt: Date };
+    expect(updates).toHaveLength(1);
+    const confirm = updates[0]?.data as {
+      status: string;
+      paymentExpiresAt: null;
+      confirmationExpiresAt: Date;
+    };
     expect(confirm.status).toBe('CONFIRMED');
-    const expected = computeConfirmationExpiresAt(scheduled as never) as Date;
+    expect(confirm.paymentExpiresAt).toBeNull();
+    const expected = computeConfirmationExpiresAt(pending as never) as Date;
     expect(confirm.confirmationExpiresAt.getTime()).toBe(expected.getTime());
     // Paid today for tomorrow: the expiry must not be "tonight".
     expect(confirm.confirmationExpiresAt.getTime()).toBeGreaterThan(Date.now() + 12 * 3600 * 1000);

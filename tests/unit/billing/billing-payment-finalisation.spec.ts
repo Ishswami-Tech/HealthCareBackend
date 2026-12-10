@@ -524,18 +524,80 @@ describe('payment finalisation - appointment payments (VIDEO_CALL)', () => {
     expect(world.enterpriseEvents('payment.completed')).toHaveLength(1);
   });
 
-  it('never confirms an appointment whose payment window already lapsed', async () => {
+  it('confirms a booking whose payment window lapsed while its slot is still free', async () => {
     const world = appointmentWorld({ paymentExpiresAt: new Date(Date.now() - 1000) });
 
     const result = await world.deliver();
 
-    expect(world.db.row('appointment', 'apt-1')['status']).toBe('PENDING');
-    expect(result.appointment).toBeUndefined();
-    // The completed payment is still announced: the listener decides (late settlement).
-    expect(world.enterpriseEvents('payment.completed')).toHaveLength(1);
+    // 2026-12-10: money received confirms the booking, even after its time to pay ran out.
+    const row = world.db.row('appointment', 'apt-1');
+    expect(row['status']).toBe('CONFIRMED');
+    expect(row['paymentExpiresAt']).toBeNull();
+    expect(row['confirmationExpiresAt']).toBeInstanceOf(Date);
+    expect(result.appointment).toBeDefined();
+    // The slot check runs under the doctor-day lock every booking takes.
+    expect(world.db.calls.some(call => call.startsWith('$executeRaw:'))).toBe(true);
+    expect(world.db.metadata('payment', 'pay-1')['settlementReview']).toBeUndefined();
   });
 
-  it.each(['CANCELLED', 'EXPIRED', 'COMPLETED', 'IN_PROGRESS'])(
+  it('revives an EXPIRED video booking paid late while its slot is still free', async () => {
+    const world = appointmentWorld({
+      status: 'EXPIRED',
+      paymentExpiresAt: new Date(Date.now() - 60_000),
+      cancellationReason: 'Payment window expired before payment was completed.',
+    });
+
+    await world.deliver();
+
+    const row = world.db.row('appointment', 'apt-1');
+    expect(row['status']).toBe('CONFIRMED');
+    expect(row['cancellationReason']).toBeNull();
+    expect(world.db.metadata('payment', 'pay-1')['settlementReview']).toBeUndefined();
+  });
+
+  it('leaves a late-paid booking alone and flags the payment when its slot was taken', async () => {
+    const world = appointmentWorld({
+      status: 'EXPIRED',
+      paymentExpiresAt: new Date(Date.now() - 60_000),
+    });
+    const booked = world.db.row('appointment', 'apt-1');
+    world.db.seed('appointment', {
+      id: 'apt-2',
+      clinicId: CLINIC_ID,
+      doctorId: 'doctor-1',
+      type: 'VIDEO_CALL',
+      status: 'CONFIRMED',
+      date: booked['date'],
+      time: booked['time'],
+      duration: 15,
+    });
+
+    const result = await world.deliver();
+
+    expect(world.db.row('appointment', 'apt-1')['status']).toBe('EXPIRED');
+    expect(world.db.row('appointment', 'apt-2')['status']).toBe('CONFIRMED');
+    expect(result.appointment).toBeUndefined();
+    expect(world.db.metadata('payment', 'pay-1')['settlementReview']).toMatchObject({
+      reason: 'LATE_SETTLEMENT',
+    });
+  });
+
+  it('leaves a late-paid booking alone and flags the payment once its visit time is over', async () => {
+    const world = appointmentWorld({
+      status: 'EXPIRED',
+      paymentExpiresAt: new Date(Date.now() - 2 * 24 * 3600 * 1000),
+      date: new Date(Date.now() - 2 * 24 * 3600 * 1000),
+    });
+
+    await world.deliver();
+
+    expect(world.db.row('appointment', 'apt-1')['status']).toBe('EXPIRED');
+    expect(world.db.metadata('payment', 'pay-1')['settlementReview']).toMatchObject({
+      reason: 'LATE_SETTLEMENT',
+    });
+  });
+
+  it.each(['CANCELLED', 'COMPLETED', 'IN_PROGRESS'])(
     'never moves a %s appointment to CONFIRMED',
     async status => {
       const world = appointmentWorld({ status });
@@ -545,6 +607,101 @@ describe('payment finalisation - appointment payments (VIDEO_CALL)', () => {
       expect(world.db.row('appointment', 'apt-1')['status']).toBe(status);
     }
   );
+});
+
+describe('payment finalisation - a retry order paid for a video booking (no appointment link)', () => {
+  // 2026-12-10: the patient paid a retry order whose payment was created without the unique
+  // Payment.appointmentId link (the first, unpaid attempt held it). The booking is found through
+  // the invoice.
+  function retryWorld(
+    appointment: Record<string, unknown>,
+    invoice: Record<string, unknown> = {}
+  ): ReturnType<typeof createFinalisationWorld> {
+    const world = createFinalisationWorld(
+      {
+        subscription: null,
+        invoice: { subscriptionId: null, appointmentId: 'apt-1', ...invoice },
+        payment: { subscriptionId: null, appointmentId: null },
+        appointment: {
+          id: 'apt-1',
+          clinicId: CLINIC_ID,
+          userId: 'user-1',
+          patientId: 'patient-1',
+          doctorId: 'doctor-1',
+          type: 'VIDEO_CALL',
+          status: 'EXPIRED',
+          paymentExpiresAt: new Date(Date.now() - 60_000),
+          date: new Date(Date.now() + 24 * 3600 * 1000),
+          time: '10:00',
+          patient: { userId: 'user-1' },
+          ...appointment,
+        },
+      },
+      gatewayResult()
+    );
+    world.db.seed('payment', {
+      id: 'pay-0',
+      clinicId: CLINIC_ID,
+      userId: 'user-1',
+      invoiceId: 'inv-1',
+      subscriptionId: null,
+      appointmentId: 'apt-1',
+      amount: 118,
+      status: 'EXPIRED',
+      transactionId: 'order-0',
+      metadata: { orderId: 'order-0', provider: 'cashfree' },
+    });
+    return world;
+  }
+
+  it('confirms the booking and moves the appointment link from the unpaid attempt to the paid one', async () => {
+    const world = retryWorld({});
+
+    await world.deliver();
+
+    expect(world.db.row('appointment', 'apt-1')['status']).toBe('CONFIRMED');
+    expect(world.db.row('payment', 'pay-1')['appointmentId']).toBe('apt-1');
+    expect(world.db.row('payment', 'pay-0')['appointmentId']).toBeNull();
+  });
+
+  it('drops the void notes the expiry left on the invoice', async () => {
+    const world = retryWorld(
+      {},
+      {
+        metadata: {
+          appointmentId: 'apt-1',
+          voidReason: 'Payment window expired',
+          voidedAt: new Date(Date.now() - 30_000).toISOString(),
+        },
+      }
+    );
+
+    await world.deliver();
+
+    const metadata = world.db.metadata('invoice', 'inv-1');
+    expect(metadata['voidReason']).toBeUndefined();
+    expect(metadata['voidedAt']).toBeUndefined();
+    expect(metadata['appointmentId']).toBe('apt-1');
+  });
+
+  it('never confirms an in-person appointment named by a desk-fee invoice', async () => {
+    const world = retryWorld({ type: 'IN_PERSON', status: 'SCHEDULED' });
+
+    await world.deliver();
+
+    // An in-person visit is confirmed by the clinic QR check-in only.
+    expect(world.db.row('appointment', 'apt-1')['status']).toBe('SCHEDULED');
+    expect(world.db.row('payment', 'pay-1')['appointmentId']).toBeNull();
+  });
+
+  it("never confirms another clinic's appointment", async () => {
+    const world = retryWorld({ clinicId: 'clinic-other' });
+
+    await world.deliver();
+
+    expect(world.db.row('appointment', 'apt-1')['status']).toBe('EXPIRED');
+    expect(world.db.row('payment', 'pay-0')['appointmentId']).toBe('apt-1');
+  });
 });
 
 describe('manual reconcile of a COMPLETED payment whose appointment is unconfirmed', () => {

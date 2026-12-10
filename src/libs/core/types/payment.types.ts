@@ -31,6 +31,12 @@ export interface PaymentIntentOptions {
   // Appointment-specific fields
   appointmentId?: string;
   appointmentType?: 'VIDEO_CALL' | 'IN_PERSON' | 'HOME_VISIT';
+  /**
+   * End of the booking's own payment window (VIDEO_CALL `paymentExpiresAt`). A provider that
+   * supports an order expiry closes the order with it (see getBookingOrderExpiry) instead of a
+   * full window after the order was opened.
+   */
+  paymentWindowEndsAt?: Date;
   clinicId?: string;
   // Invoice and prescription fields
   invoiceId?: string;

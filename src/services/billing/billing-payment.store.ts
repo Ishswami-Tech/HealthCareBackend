@@ -7,18 +7,28 @@
  * decision taken from them can be older than the claim another delivery committed a moment ago.
  */
 import type { DatabaseService } from '@infrastructure/database';
+import { formatDateKeyInIST } from '@utils/date-time.util';
 import {
   asJsonRecord,
+  bookingPaymentsWhere,
+  decidePaidConfirmation,
+  needsSlotCheckForPaidConfirmation,
   readFinalisationMarker,
-} from '@services/billing/billing-payment-finalisation.util';
-import type {
-  FinalisationMarker,
-  JsonRecord,
+  resolvePaidConfirmationExpiresAt,
+  withoutVoidNotes,
+  type FinalisationMarker,
+  type JsonRecord,
+  type PaidConfirmationOutcome,
 } from '@services/billing/billing-payment-finalisation.util';
 import {
   openAttemptsToClose,
   planInvoicePaymentAttempt,
 } from '@services/billing/invoice-payment-attempt.util';
+import {
+  doctorDayLockKey,
+  findConflictingSlotKind,
+  readDoctorDayAppointments,
+} from '@services/appointments/core/appointment-slot-conflict.util';
 
 export interface PaymentRow {
   id: string;
@@ -41,6 +51,7 @@ export interface InvoiceRow {
   clinicId: string;
   userId: string;
   subscriptionId: string | null;
+  appointmentId?: string | null;
   status: string;
   amount: number;
   totalAmount: number;
@@ -69,7 +80,49 @@ interface InvoiceDelegate {
 }
 
 interface AppointmentDelegate {
+  findUnique: (args: {
+    where: { id: string };
+    select: Record<string, true>;
+  }) => Promise<BookingRow | null>;
   updateMany: (args: { where: WhereInput; data: WhereInput }) => Promise<UpdateManyResult>;
+}
+
+/** The appointment columns a payment confirmation decides from. */
+export interface BookingRow {
+  id: string;
+  clinicId: string;
+  doctorId: string;
+  type: string | null;
+  status: string | null;
+  date: Date | string | null;
+  time: string | null;
+  duration: number | null;
+  paymentExpiresAt: Date | null;
+}
+
+const BOOKING_ROW_SELECT: Record<keyof BookingRow, true> = {
+  id: true,
+  clinicId: true,
+  doctorId: true,
+  type: true,
+  status: true,
+  date: true,
+  time: true,
+  duration: true,
+  paymentExpiresAt: true,
+};
+
+export interface PaidConfirmationResult {
+  outcome: PaidConfirmationOutcome;
+  /** The appointment status the decision was taken from (null when it does not exist). */
+  priorStatus: string | null;
+  /** True when the payment took the appointment link over from an earlier attempt. */
+  linkTakenOver: boolean;
+  /**
+   * Read-cache entries (`entity:id`) that could not be dropped after a confirmation. The
+   * database holds the new state; the caller logs them, they age out via their TTL.
+   */
+  staleCacheEntries?: string[];
 }
 
 interface SubscriptionDelegate {
@@ -149,6 +202,21 @@ export class BillingPaymentStore {
       async client =>
         (client as unknown as StoreClient).invoice.findUnique({ where: { id: invoiceId } }),
       this.audit(clinicId, 'INVOICE', invoiceId, 'READ_FRESH', {}, true)
+    );
+  }
+
+  /**
+   * Fresh read of every payment of a booking: the one holding its Payment.appointmentId link and
+   * every attempt on an invoice of that appointment (invoice column or metadata) - a retry
+   * order's payment is created without the link (2026-12-10).
+   */
+  async listBookingPayments(appointmentId: string, clinicId: string): Promise<PaymentRow[]> {
+    return this.database.executeHealthcareWrite(
+      async client =>
+        (client as unknown as StoreClient).payment.findMany({
+          where: { clinicId, ...bookingPaymentsWhere(appointmentId) },
+        }),
+      this.audit(clinicId, 'PAYMENT', appointmentId, 'READ_BOOKING_PAYMENTS', {}, true)
     );
   }
 
@@ -617,46 +685,167 @@ export class BillingPaymentStore {
   }
 
   /**
-   * Conditional appointment confirmation: matches only while the appointment is still in a state
-   * a payment may advance (and, when enforced, while its payment window is still open).
+   * Fresh read (write client, never a cache) of the booking a payment attempt is about to be
+   * opened for, so the "time to pay ran out" refusal decides on the row the expiry sweep writes.
    */
-  async confirmAppointment(args: {
-    appointmentId: string;
-    appointmentClinicId: string;
-    statusFilter: { in: string[] } | { notIn: string[] };
-    enforcePaymentWindow: boolean;
-    confirmationExpiresAt: Date | null;
-    confirmedStatus: string;
-    details: Record<string, unknown>;
-    actorUserId?: string;
-  }): Promise<boolean> {
-    const now = new Date();
-    const result = await this.database.executeHealthcareWrite(
+  async readBooking(appointmentId: string, clinicId: string): Promise<BookingRow | null> {
+    const row = await this.database.executeHealthcareWrite(
       async client =>
-        (client as unknown as StoreClient).appointment.updateMany({
-          where: {
-            id: args.appointmentId,
-            status: args.statusFilter,
-            ...(args.enforcePaymentWindow
-              ? { OR: [{ paymentExpiresAt: null }, { paymentExpiresAt: { gt: now } }] }
-              : {}),
-          },
-          data: {
-            status: args.confirmedStatus,
-            confirmationExpiresAt: args.confirmationExpiresAt,
-          },
+        (client as unknown as StoreClient).appointment.findUnique({
+          where: { id: appointmentId },
+          select: BOOKING_ROW_SELECT,
         }),
-      {
-        ...this.audit(
-          args.appointmentClinicId,
-          'APPOINTMENT',
-          args.appointmentId,
-          'UPDATE',
-          args.details
-        ),
-        userId: args.actorUserId ?? 'system',
-      }
+      this.audit(clinicId, 'APPOINTMENT', appointmentId, 'READ_FRESH', {}, true)
     );
-    return result.count > 0;
+    // Tenant isolation: another clinic's appointment is "not found" here.
+    return row && row.clinicId === clinicId ? row : null;
+  }
+
+  /**
+   * Confirms the booking a gateway-confirmed payment paid for, in one transaction:
+   *  1. reads the appointment fresh and decides (decidePaidConfirmation): a late payment for a
+   *     booking that released its slot is checked against the doctor's day under the same advisory
+   *     lock a new booking takes, so the slot can never be given twice;
+   *  2. CONFIRMED, payment window and cancellation reason cleared, `confirmationExpiresAt` from the
+   *     visit's own start - conditional on the status it was decided from;
+   *  3. the payment takes over the unique Payment.appointmentId link from an earlier, unpaid
+   *     attempt (the 2026-12-10 retry order was created without it), never from a completed one;
+   *  4. the invoice drops the void notes a system void left on it.
+   * Nothing is written unless the outcome is 'confirmed'. The caller logs the transition.
+   */
+  async confirmPaidAppointment(args: {
+    appointmentId: string;
+    clinicId: string;
+    paymentId: string;
+    invoiceId: string | null;
+    manual: boolean;
+    now: Date;
+  }): Promise<PaidConfirmationResult> {
+    const result = await this.database.executeInTransaction<
+      PaidConfirmationResult & { delinkedPaymentIds: string[] }
+    >(async client => {
+      const tx = client as unknown as TransactionStoreClient;
+      const readOwnBooking = async (): Promise<BookingRow | null> => {
+        const found = await tx.appointment.findUnique({
+          where: { id: args.appointmentId },
+          select: BOOKING_ROW_SELECT,
+        });
+        // Tenant isolation: a payment never confirms another clinic's appointment.
+        return found && found.clinicId === args.clinicId ? found : null;
+      };
+      let row = await readOwnBooking();
+      const dayKey = row?.date ? formatDateKeyInIST(row.date) || null : null;
+      let slotTaken = false;
+      if (row && !args.manual && dayKey && needsSlotCheckForPaidConfirmation(row, args.now)) {
+        const lockKey = doctorDayLockKey(row.doctorId, dayKey);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey})::bigint)`;
+        // Re-read under the lock: the decision must see what a concurrent booking committed.
+        row = await readOwnBooking();
+        if (row) {
+          const dayRows = await readDoctorDayAppointments(
+            tx as unknown as Record<string, unknown>,
+            {
+              doctorId: row.doctorId,
+              clinicId: row.clinicId,
+              dayKey,
+              excludeAppointmentId: row.id,
+            }
+          );
+          slotTaken =
+            findConflictingSlotKind(dayRows, {
+              type: row.type,
+              time: String(row.time ?? ''),
+              durationMinutes: row.duration,
+            }) !== null;
+        }
+      }
+
+      const outcome = decidePaidConfirmation(row, {
+        manual: args.manual,
+        now: args.now,
+        slotTaken,
+      });
+      const priorStatus = row ? String(row.status ?? '').toUpperCase() : null;
+      if (outcome !== 'confirmed' || !row) {
+        return { outcome, priorStatus, linkTakenOver: false, delinkedPaymentIds: [] };
+      }
+
+      const updated = await tx.appointment.updateMany({
+        where: { id: row.id, status: row.status },
+        data: {
+          status: 'CONFIRMED',
+          // Explicit, from the visit's own start: see billing.events.ts 'Auto-confirm after payment'.
+          confirmationExpiresAt: resolvePaidConfirmationExpiresAt(row, args.now),
+          paymentExpiresAt: null,
+          cancellationReason: null,
+        },
+      });
+      if (updated.count !== 1) {
+        // The row moved on since it was read: nothing was written.
+        return {
+          outcome: 'not-payable',
+          priorStatus,
+          linkTakenOver: false,
+          delinkedPaymentIds: [],
+        };
+      }
+
+      let linkTakenOver = false;
+      let delinkedPaymentIds: string[] = [];
+      const holders = await tx.payment.findMany({
+        where: { appointmentId: row.id, clinicId: args.clinicId, id: { not: args.paymentId } },
+      });
+      const paidHolder = holders.some(
+        holder => String(holder.status).toUpperCase() === 'COMPLETED'
+      );
+      const self = await tx.payment.findUnique({ where: { id: args.paymentId } });
+      if (self && self.clinicId === args.clinicId && self.appointmentId !== row.id && !paidHolder) {
+        if (holders.length > 0) {
+          await tx.payment.updateMany({
+            where: { appointmentId: row.id, id: { not: args.paymentId } },
+            data: { appointmentId: null },
+          });
+          delinkedPaymentIds = holders.map(holder => holder.id);
+        }
+        await tx.payment.updateMany({
+          where: { id: args.paymentId, clinicId: args.clinicId },
+          data: { appointmentId: row.id },
+        });
+        linkTakenOver = true;
+      }
+
+      if (args.invoiceId) {
+        const invoice = await tx.invoice.findUnique({ where: { id: args.invoiceId } });
+        const cleaned = withoutVoidNotes(invoice?.metadata);
+        if (invoice && cleaned) {
+          await tx.invoice.updateMany({
+            where: { id: invoice.id },
+            data: { metadata: cleaned },
+          });
+        }
+      }
+
+      return { outcome, priorStatus, linkTakenOver, delinkedPaymentIds };
+    });
+    const { delinkedPaymentIds, ...confirmation } = result;
+    if (confirmation.outcome !== 'confirmed') {
+      return confirmation;
+    }
+    // The transaction bypassed the read caches (findAppointmentByIdSafe & co. are cached): drop
+    // them, so the payment.completed listener, the join gate and the lists read the new state.
+    // The payments that lost the link are dropped too (their cached row still names the booking).
+    const entries: Array<[string, string]> = [
+      ['appointment', args.appointmentId],
+      ['payment', args.paymentId],
+      ...delinkedPaymentIds.map((id): [string, string] => ['payment', id]),
+      ...(args.invoiceId ? [['invoice', args.invoiceId] as [string, string]] : []),
+    ];
+    const settled = await Promise.allSettled(
+      entries.map(([entity, id]) => this.database.invalidateEntityCache(entity, id, args.clinicId))
+    );
+    const staleCacheEntries = entries
+      .filter((_entry, index) => settled[index]?.status === 'rejected')
+      .map(([entity, id]) => `${entity}:${id}`);
+    return staleCacheEntries.length > 0 ? { ...confirmation, staleCacheEntries } : confirmation;
   }
 }

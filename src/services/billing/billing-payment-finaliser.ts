@@ -20,7 +20,7 @@ import { LogLevel } from '@core/types';
 import type { AppointmentWithRelations } from '@core/types';
 import type { PaymentStatusResult } from '@core/types/payment.types';
 import type { PaymentStatus } from '@core/types/enums.types';
-import { AppointmentStatus } from '@dtos/appointment.dto';
+import { isVideoCallAppointmentType } from '@core/types/appointment-guards.types';
 import type { UpdatePaymentDto } from '@dtos/billing.dto';
 import {
   FINALISATION_GRACE_MS,
@@ -28,11 +28,12 @@ import {
   buildFinalisationMarker,
   classifyFinalisationClaim,
   createClaimToken,
+  invoiceAppointmentId,
   isDistinctGatewayPayment,
   ownsClaim,
   readFinalisationMarker,
-  resolvePaidConfirmationExpiresAt,
   type JsonRecord,
+  type PaidConfirmationOutcome,
   type SettlementAnomalyReason,
 } from '@services/billing/billing-payment-finalisation.util';
 import type {
@@ -132,6 +133,21 @@ export interface FinalisationOutcome {
   appointment?: unknown;
   /** The winner is still finalising: retry shortly. No side effect was run by this call. */
   processing?: boolean;
+  /** What happened to the booking the payment paid for (absent when it has none). */
+  confirmation?: PaidConfirmationOutcome;
+}
+
+interface AppointmentConfirmation {
+  appointment: AppointmentWithRelations | null;
+  /** The booking the payment paid for: its own link, else its invoice's appointment. */
+  appointmentId: string | null;
+  changed: boolean;
+  outcome: PaidConfirmationOutcome | null;
+}
+
+/** The booking stays released and the payment is flagged LATE_SETTLEMENT (refund / rebook). */
+function isRefusedLateConfirmation(outcome: PaidConfirmationOutcome | null): boolean {
+  return outcome === 'slot-taken' || outcome === 'slot-passed';
 }
 
 interface SideEffectContext {
@@ -144,12 +160,6 @@ interface SideEffectContext {
   /** Admin repair: confirm even when the payment window elapsed. */
   manualActorUserId?: string;
 }
-
-const PAYABLE_APPOINTMENT_STATUSES: readonly string[] = [
-  AppointmentStatus.PENDING,
-  AppointmentStatus.SCHEDULED,
-  AppointmentStatus.FOLLOW_UP_SCHEDULED,
-];
 
 function lower(value: unknown): string {
   return (typeof value === 'string' ? value : '').toLowerCase();
@@ -173,9 +183,18 @@ export class BillingPaymentFinaliser {
       return this.handleSettledPayment(input);
     }
 
-    // The gateway reports success for a payment this system already cancelled or expired: the
-    // booking was released. Never revive it; it is only logged and announced (no refunds for
-    // visits that never take place).
+    // The gateway reports success for a payment this system already cancelled or expired. Money
+    // was received: a payment for a booking (its own link or its invoice's appointment) whose
+    // amount matches is finalised normally, and the booking is confirmed when its slot is still
+    // free (decidePaidConfirmation), else flagged there. Anything else (a plan checkout) is only
+    // recorded and flagged, never revived.
+    if (
+      (currentStatus === 'cancelled' || currentStatus === 'expired') &&
+      incomingCompleted &&
+      (await this.isRevivableBookingPayment(input))
+    ) {
+      return this.claimAndApply(input, depth);
+    }
     if ((currentStatus === 'cancelled' || currentStatus === 'expired') && incomingCompleted) {
       await this.ports.flagSettlement({
         paymentId: payment.id,
@@ -247,31 +266,40 @@ export class BillingPaymentFinaliser {
    */
   async repairManually(
     payment: PaymentRow,
-    args: { actorUserId: string; orderId: string }
+    args: {
+      actorUserId: string;
+      orderId: string;
+      /**
+       * false: a system repair (the VIDEO_CALL expiry sweep found the payment completed): the
+       * booking is confirmed by the normal rules (slot still free and not over), not as staff.
+       */
+      manual?: boolean;
+    }
   ): Promise<FinalisationOutcome> {
+    const manual = args.manual !== false;
     const fresh = (await this.ports.store.readPayment(payment.id, payment.clinicId)) ?? payment;
     const repaired = await this.repairCompleted(fresh, {
       force: true,
       orderId: args.orderId,
-      manualActorUserId: args.actorUserId,
+      ...(manual ? { manualActorUserId: args.actorUserId } : {}),
     });
     if (repaired) {
       return repaired;
     }
 
-    const { appointment, changed } = await this.confirmAppointment({
+    const { appointment, appointmentId, changed, outcome } = await this.confirmAppointment({
       payment: fresh,
       clinicId: fresh.clinicId,
       orderId: args.orderId,
       claimToken: '',
       gatewayStatus: 'completed',
       gatewayAmount: fresh.amount,
-      manualActorUserId: args.actorUserId,
+      ...(manual ? { manualActorUserId: args.actorUserId } : {}),
     });
-    if (changed && appointment && fresh.appointmentId) {
+    if (changed && appointment && appointmentId) {
       void this.ports
         .syncAppointment({
-          appointmentId: fresh.appointmentId,
+          appointmentId,
           clinicId: appointment.clinicId || fresh.clinicId,
           paymentId: fresh.id,
           amount: fresh.amount,
@@ -291,11 +319,15 @@ export class BillingPaymentFinaliser {
         status: 'completed',
         amount: fresh.amount,
         ...(fresh.userId ? { userId: fresh.userId } : {}),
-        appointmentId: fresh.appointmentId,
+        appointmentId,
         appointment,
       });
     }
-    return { payment: fresh, ...(appointment ? { appointment } : {}) };
+    return {
+      payment: fresh,
+      ...(appointment ? { appointment } : {}),
+      ...(outcome ? { confirmation: outcome } : {}),
+    };
   }
 
   /** Sweeper entry: repairs payments stuck between claim and side effects. */
@@ -462,6 +494,7 @@ export class BillingPaymentFinaliser {
       payment,
       ...(effects.invoice ? { invoice: effects.invoice } : {}),
       ...(effects.appointment ? { appointment: effects.appointment } : {}),
+      ...(effects.confirmation ? { confirmation: effects.confirmation } : {}),
     };
   }
 
@@ -621,6 +654,7 @@ export class BillingPaymentFinaliser {
       payment: updatedPayment,
       ...(effects.invoice ? { invoice: effects.invoice } : {}),
       ...(effects.appointment ? { appointment: effects.appointment } : {}),
+      ...(effects.confirmation ? { confirmation: effects.confirmation } : {}),
     };
   }
 
@@ -628,9 +662,11 @@ export class BillingPaymentFinaliser {
    * The full, individually idempotent set of side effects of a completed payment. Runs for the
    * claim winner and, unchanged, for a repair run. `sideEffectsAppliedAt` is stamped last.
    */
-  private async applyCompletedSideEffects(
-    ctx: SideEffectContext
-  ): Promise<{ invoice?: unknown; appointment?: unknown }> {
+  private async applyCompletedSideEffects(ctx: SideEffectContext): Promise<{
+    invoice?: unknown;
+    appointment?: unknown;
+    confirmation?: PaidConfirmationOutcome;
+  }> {
     const { payment, clinicId } = ctx;
 
     // 1. Invoice: PAID only once completed payments cover the total; a second payment on an
@@ -693,14 +729,14 @@ export class BillingPaymentFinaliser {
       await this.ports.recordSubscriptionLedger(payment.id, clinicId, subscriptionId);
     }
 
-    // 3. Appointment: conditional on an allowed prior state.
-    const appointment = payment.appointmentId
-      ? (await this.confirmAppointment(ctx)).appointment
-      : null;
-    if (appointment && payment.appointmentId) {
+    // 3. Appointment: the booking the payment paid for (its own link, else its invoice's
+    //    appointment: a retry order's payment has no link), conditional on an allowed prior state.
+    const confirmation = await this.confirmAppointment(ctx);
+    const { appointment, appointmentId } = confirmation;
+    if (appointment && appointmentId) {
       void this.ports
         .syncAppointment({
-          appointmentId: payment.appointmentId,
+          appointmentId,
           clinicId: appointment.clinicId || clinicId,
           paymentId: payment.id,
           amount: ctx.gatewayAmount,
@@ -711,11 +747,15 @@ export class BillingPaymentFinaliser {
           this.ports.log(LogLevel.WARN, 'Failed to sync appointment after payment', {
             clinicId,
             paymentId: payment.id,
-            appointmentId: payment.appointmentId,
+            appointmentId,
             error: error instanceof Error ? error.message : String(error),
           })
         );
     }
+    // A late payment the booking could not take (slot given away / over) was flagged above: the
+    // payment.completed listener must not see the booking, or it would act on it again.
+    const announcedAppointmentId =
+      appointmentId && !isRefusedLateConfirmation(confirmation.outcome) ? appointmentId : null;
 
     // 4. payment.completed - only the run that completes the finalisation emits it (awaited, so
     //    a failure leaves the marker unset and the repair path emits it again).
@@ -725,7 +765,7 @@ export class BillingPaymentFinaliser {
       status: ctx.gatewayStatus,
       amount: ctx.gatewayAmount,
       ...(payment.userId ? { userId: payment.userId } : {}),
-      ...(payment.appointmentId ? { appointmentId: payment.appointmentId } : {}),
+      ...(announcedAppointmentId ? { appointmentId: announcedAppointmentId } : {}),
       ...(appointment ? { appointment } : {}),
       ...(subscriptionId ? { subscriptionId } : {}),
     });
@@ -738,6 +778,7 @@ export class BillingPaymentFinaliser {
         ? { invoice: settlement.invoice }
         : {}),
       ...(appointment ? { appointment } : {}),
+      ...(confirmation.outcome ? { confirmation: confirmation.outcome } : {}),
     };
   }
 
@@ -757,45 +798,135 @@ export class BillingPaymentFinaliser {
     }
   }
 
-  private async confirmAppointment(
-    ctx: SideEffectContext
-  ): Promise<{ appointment: AppointmentWithRelations | null; changed: boolean }> {
+  /**
+   * The booking a payment paid for: its own Payment.appointmentId, else the VIDEO_CALL booking of
+   * its invoice (a retry order's payment is created without the link, which the first attempt
+   * holds). The invoice fallback is for video bookings only: a walk-in desk-fee invoice names its
+   * in-person appointment too, and a payment must never confirm one (that takes the QR check-in).
+   */
+  private async resolveAppointmentId(
+    payment: PaymentRow,
+    clinicId: string
+  ): Promise<string | null> {
+    if (payment.appointmentId) {
+      return payment.appointmentId;
+    }
+    if (!payment.invoiceId) {
+      return null;
+    }
+    const appointmentId = invoiceAppointmentId(
+      await this.ports.store.readInvoice(payment.invoiceId, clinicId)
+    );
+    return appointmentId && (await this.isVideoBooking(appointmentId, clinicId))
+      ? appointmentId
+      : null;
+  }
+
+  private async isVideoBooking(appointmentId: string, clinicId: string): Promise<boolean> {
+    const booking = await this.ports.store.readBooking(appointmentId, clinicId);
+    return booking !== null && isVideoCallAppointmentType(booking.type);
+  }
+
+  /**
+   * A released payment the gateway reports paid that belongs to a VIDEO_CALL booking, for its
+   * full amount (only a video booking is revived after its window, see decidePaidConfirmation).
+   */
+  private async isRevivableBookingPayment(input: FinaliserInput): Promise<boolean> {
+    const gatewayAmount = Number(input.paymentStatus.amount);
+    if (
+      Number.isFinite(gatewayAmount) &&
+      gatewayAmount > 0 &&
+      Math.abs(gatewayAmount - Number(input.payment.amount)) > 0.01
+    ) {
+      return false;
+    }
+    const appointmentId = await this.resolveAppointmentId(input.payment, input.clinicId);
+    return appointmentId !== null && (await this.isVideoBooking(appointmentId, input.clinicId));
+  }
+
+  /**
+   * Confirms the booking the payment paid for (BillingPaymentStore.confirmPaidAppointment): any
+   * payment received confirms it, also after its payment window, also once the expiry sweep
+   * EXPIRED it - unless its slot was given to someone else or its time is over, then the booking
+   * stays released and the payment is flagged LATE_SETTLEMENT (REFUND_OR_REBOOK) for the clinic.
+   */
+  private async confirmAppointment(ctx: SideEffectContext): Promise<AppointmentConfirmation> {
     const { payment } = ctx;
-    if (!payment.appointmentId) {
-      return { appointment: null, changed: false };
+    const appointmentId = await this.resolveAppointmentId(payment, ctx.clinicId);
+    if (!appointmentId) {
+      return { appointment: null, appointmentId: null, changed: false, outcome: null };
     }
-    const appointment = await this.ports.loadAppointment(payment.appointmentId);
-    if (!appointment) {
-      return { appointment: null, changed: false };
-    }
-    if (String(appointment.status).toUpperCase() === String(AppointmentStatus.CONFIRMED)) {
-      return { appointment, changed: false };
+    const manual = ctx.manualActorUserId !== undefined;
+    const result = await this.ports.store.confirmPaidAppointment({
+      appointmentId,
+      clinicId: ctx.clinicId,
+      paymentId: payment.id,
+      invoiceId: payment.invoiceId,
+      manual,
+      now: new Date(),
+    });
+    const logContext = {
+      clinicId: ctx.clinicId,
+      paymentId: payment.id,
+      appointmentId,
+      orderId: ctx.orderId,
+      priorStatus: result.priorStatus,
+      outcome: result.outcome,
+      ...(manual ? { actorUserId: ctx.manualActorUserId } : {}),
+    };
+    if (result.staleCacheEntries) {
+      await this.ports.log(
+        LogLevel.WARN,
+        'Booking confirmed but some read caches could not be dropped; they expire via their TTL',
+        { ...logContext, staleCacheEntries: result.staleCacheEntries }
+      );
     }
 
-    const manual = ctx.manualActorUserId !== undefined;
-    const confirmed = await this.ports.store.confirmAppointment({
-      appointmentId: appointment.id,
-      appointmentClinicId: appointment.clinicId || ctx.clinicId,
-      statusFilter: manual
-        ? { notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.COMPLETED] }
-        : { in: [...PAYABLE_APPOINTMENT_STATUSES] },
-      enforcePaymentWindow: !manual,
-      // Computed from the appointment's own start: see billing.events.ts 'Auto-confirm after payment'.
-      confirmationExpiresAt: resolvePaidConfirmationExpiresAt(appointment),
-      confirmedStatus: AppointmentStatus.CONFIRMED,
-      details: {
-        reason: manual ? 'Manual payment reconciliation' : 'Payment callback completed',
-        paymentId: payment.id,
-        orderId: ctx.orderId,
-      },
-      ...(ctx.manualActorUserId ? { actorUserId: ctx.manualActorUserId } : {}),
-    });
-    if (!confirmed) {
-      return { appointment: null, changed: false };
+    if (result.outcome === 'confirmed') {
+      await this.ports.log(
+        result.priorStatus === 'EXPIRED' ? LogLevel.WARN : LogLevel.INFO,
+        manual
+          ? 'Appointment confirmed by manual payment reconciliation'
+          : result.priorStatus === 'EXPIRED'
+            ? 'Late payment received for an expired booking whose slot is still free: booking confirmed'
+            : 'Appointment confirmed after payment',
+        { ...logContext, linkTakenOver: result.linkTakenOver }
+      );
+      return {
+        appointment: await this.ports.loadAppointment(appointmentId),
+        appointmentId,
+        changed: true,
+        outcome: result.outcome,
+      };
     }
-    return {
-      appointment: (await this.ports.loadAppointment(payment.appointmentId)) ?? appointment,
-      changed: true,
-    };
+    if (result.outcome === 'already-confirmed') {
+      return {
+        appointment: await this.ports.loadAppointment(appointmentId),
+        appointmentId,
+        changed: false,
+        outcome: result.outcome,
+      };
+    }
+    if (isRefusedLateConfirmation(result.outcome)) {
+      await this.ports.log(
+        LogLevel.WARN,
+        result.outcome === 'slot-taken'
+          ? 'Late payment received but the slot was given to another booking: booking left as it is, payment flagged for refund / rebook'
+          : 'Late payment received after the visit time: booking left as it is, payment flagged for refund / rebook',
+        logContext
+      );
+      await this.ports.flagSettlement({
+        paymentId: payment.id,
+        clinicId: ctx.clinicId,
+        reason: 'LATE_SETTLEMENT',
+        appointmentId,
+        orderId: ctx.orderId,
+        amount: payment.amount,
+        userId: payment.userId,
+        ...(payment.transactionId ? { transactionId: payment.transactionId } : {}),
+        ...(payment.invoiceId ? { invoiceId: payment.invoiceId } : {}),
+      });
+    }
+    return { appointment: null, appointmentId, changed: false, outcome: result.outcome };
   }
 }
