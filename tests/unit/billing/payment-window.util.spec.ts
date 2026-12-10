@@ -4,11 +4,13 @@ import {
   decideWindowVerdict,
   GATEWAY_UNREACHABLE_GRACE_MS,
   invoicePaymentExpiresAt,
+  isBookingPaymentWindowClosed,
   isPastPaymentWindow,
   isReadyToExpire,
   PROVIDER_EXPIRY_BUFFER_MS,
 } from '../../../src/services/billing/payment-window.util';
 import {
+  getBookingOrderExpiry,
   getPaymentWindowMinutes,
   getProviderOrderExpiry,
   toIstIsoString,
@@ -117,5 +119,55 @@ describe('invoicePaymentExpiresAt', () => {
     expect(
       invoicePaymentExpiresAt([{ status: 'EXPIRED', createdAt: OPENED }], WINDOW_MS)
     ).toBeNull();
+  });
+});
+
+describe('booking payment window (2026-12-10 late payment)', () => {
+  const NOW = new Date('2026-12-10T04:45:16.000Z');
+
+  it('closes a retry order with the booking window, not a full window after it opened', () => {
+    const windowEnd = new Date(NOW.getTime() + 20 * 60_000);
+
+    expect(getBookingOrderExpiry(windowEnd, NOW).getTime()).toBe(
+      windowEnd.getTime() + PROVIDER_EXPIRY_BUFFER_MS
+    );
+  });
+
+  it('never goes below the provider minimum expiry', () => {
+    const windowEnd = new Date(NOW.getTime() + 60_000);
+
+    expect(getBookingOrderExpiry(windowEnd, NOW).getTime()).toBe(
+      getProviderOrderExpiry(NOW).getTime()
+    );
+  });
+
+  it('falls back to the app-wide window without a booking window', () => {
+    expect(getBookingOrderExpiry(undefined, NOW).getTime()).toBe(
+      getProviderOrderExpiry(NOW).getTime()
+    );
+    expect(getBookingOrderExpiry(new Date('invalid'), NOW).getTime()).toBe(
+      getProviderOrderExpiry(NOW).getTime()
+    );
+  });
+
+  it('treats an EXPIRED booking or a passed paymentExpiresAt as closed to new payments', () => {
+    expect(isBookingPaymentWindowClosed({ status: 'EXPIRED', paymentExpiresAt: null }, NOW)).toBe(
+      true
+    );
+    expect(
+      isBookingPaymentWindowClosed(
+        { status: 'PENDING', paymentExpiresAt: new Date(NOW.getTime() - 1000) },
+        NOW
+      )
+    ).toBe(true);
+    expect(
+      isBookingPaymentWindowClosed(
+        { status: 'PENDING', paymentExpiresAt: new Date(NOW.getTime() + 60_000) },
+        NOW
+      )
+    ).toBe(false);
+    expect(isBookingPaymentWindowClosed({ status: 'PENDING', paymentExpiresAt: null }, NOW)).toBe(
+      false
+    );
   });
 });

@@ -14,6 +14,7 @@
  * - Follows SOLID principles
  */
 
+import { isVideoCallAppointmentType } from '@core/types/appointment-guards.types';
 import {
   Injectable,
   OnModuleInit,
@@ -70,6 +71,7 @@ import {
 } from '@core/types/video-database.types';
 import { RbacService } from '@core/rbac/rbac.service';
 import { BillingService } from '@services/billing/billing.service';
+import { bookingPaymentsWhere } from '@services/billing/billing-payment-finalisation.util';
 import { normalizeAppointmentId } from '@utils/appointment-id.utils';
 import { parseIstDateTime, nowIso } from '@utils/date-time.util';
 import {
@@ -764,6 +766,7 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
       // the caller must belong to the appointment's clinic and be a participant or clinic staff.
       await this.authorizeVideoCaller(appointment, userId, userRole, caller);
 
+      appointment = await this.withInvoicePayments(appointment);
       this.ensureAppointmentJoinable(appointment, userRole);
       this.ensureWithinPatientJoinWindow(appointment, userRole);
 
@@ -998,6 +1001,53 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * The appointment with the payments recorded against its invoice when its linked payment does
+   * not show it paid: a retry order's payment is created without the unique appointment link
+   * (2026-12-10: a patient who paid was told "Payment is required before joining"). Only read
+   * for a VIDEO_CALL that is not already paid by its linked payment.
+   */
+  private async withInvoicePayments<
+    T extends AppointmentPaymentLike & { id: string; clinicId: string; type?: unknown },
+  >(appointment: T): Promise<T> {
+    if (!isVideoCallAppointmentType(appointment.type) || isAppointmentPaid(appointment)) {
+      return appointment;
+    }
+    try {
+      const invoicePayments = await this.databaseService.executeHealthcareRead(async client =>
+        (
+          client as unknown as {
+            payment: {
+              findMany: (args: {
+                where: Record<string, unknown>;
+                select: { status: true };
+                take: number;
+              }) => Promise<Array<{ status: string | null }>>;
+            };
+          }
+        ).payment.findMany({
+          where: {
+            clinicId: appointment.clinicId,
+            status: 'COMPLETED',
+            ...bookingPaymentsWhere(appointment.id),
+          },
+          select: { status: true },
+          take: 1,
+        })
+      );
+      return invoicePayments.length > 0 ? { ...appointment, invoicePayments } : appointment;
+    } catch (error: unknown) {
+      void this.loggingService.log(
+        LogType.SYSTEM,
+        LogLevel.WARN,
+        `Could not read the invoice payments of a video appointment: ${extractErrorMessage(error) ?? 'Unknown error'}`,
+        'VideoService.withInvoicePayments',
+        { appointmentId: appointment.id }
+      );
+      return appointment;
+    }
+  }
+
   private ensureAppointmentJoinable(
     appointment: {
       id: string;
@@ -1116,7 +1166,9 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
     }
 
     const appointmentStatus = String(appointment.status || '').toUpperCase();
-    const paymentCompleted = isAppointmentPaid(appointment as AppointmentPaymentLike);
+    const paymentCompleted = isAppointmentPaid(
+      (await this.withInvoicePayments(appointment)) as AppointmentPaymentLike
+    );
     const paymentRequired =
       String(appointment.type || '').toUpperCase() === 'VIDEO_CALL' && !paymentCompleted;
     const scheduledWindow = this.resolveAppointmentVideoWindow(appointment);
@@ -1843,6 +1895,7 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
       }
 
       await this.authorizeVideoCaller(appointment, userId, userRole, caller);
+      appointment = await this.withInvoicePayments(appointment);
       this.ensureAppointmentJoinable(appointment, userRole);
       this.ensureWithinPatientJoinWindow(appointment, userRole);
 
@@ -2688,7 +2741,7 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
     const normalizedUserRole = String(accessContext.userRole || '').toLowerCase();
     this.ensureAppointmentJoinable(
       {
-        ...appointment,
+        ...(await this.withInvoicePayments(appointment)),
         clinicId: appointment.clinicId,
       },
       normalizedUserRole as 'patient' | 'doctor' | 'receptionist' | 'clinic_admin'

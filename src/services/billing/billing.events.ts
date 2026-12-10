@@ -10,7 +10,10 @@ import { LogType, LogLevel, AppointmentStatus, PaymentStatus } from '@core/types
 import type { AppointmentWithRelations } from '@core/types';
 import { formatCurrency } from '@utils/currency.util';
 import { humanizeVisitWhen } from '@utils/appointment-when.util';
-import { resolvePaidConfirmationExpiresAt } from './billing-payment-finalisation.util';
+import {
+  PAYMENT_CONFIRMABLE_STATUSES,
+  resolvePaidConfirmationExpiresAt,
+} from '@services/billing/billing-payment-finalisation.util';
 
 /**
  * Appointment statuses that are over. A payment that completes after the appointment reached one
@@ -23,13 +26,6 @@ const SETTLED_APPOINTMENT_STATUSES: ReadonlySet<string> = new Set([
   String(AppointmentStatus.COMPLETED),
   String(AppointmentStatus.NO_SHOW),
 ]);
-
-/** Statuses a completed payment may advance (PENDING → SCHEDULED, SCHEDULED → CONFIRMED). */
-const PAYABLE_APPOINTMENT_STATUSES: readonly AppointmentStatus[] = [
-  AppointmentStatus.PENDING,
-  AppointmentStatus.SCHEDULED,
-  AppointmentStatus.FOLLOW_UP_SCHEDULED,
-];
 
 /**
  * Email address that receives an internal notification every time a
@@ -483,11 +479,9 @@ export class BillingEventsListener {
             resolvedClinicId
           );
 
-          // After settling the appointment to SCHEDULED, immediately
-          // confirm it. VIDEO_CALL appointments that just paid are
-          // doctor-confirmed by virtue of payment (per product spec);
-          // they don't need a separate receptionist confirmation step.
-          // Re-read so we always work with fresh data.
+          // A row still SCHEDULED (settled before payments confirmed in one step) is confirmed
+          // now: a paid VIDEO_CALL is doctor-confirmed by virtue of payment. Re-read so we
+          // always work with fresh data.
           const settledAppointment =
             (await this.databaseService.findAppointmentByIdSafe(appointmentId)) || appointment;
           if (
@@ -670,8 +664,8 @@ export class BillingEventsListener {
   }
 
   /**
-   * Release the payment hold on the appointment and, while it is still in the booking flow, move
-   * it one step forward (PENDING → SCHEDULED, otherwise → CONFIRMED).
+   * Release the payment hold on the appointment and, while it is still in the booking flow,
+   * confirm it (PENDING / SCHEDULED → CONFIRMED in one step).
    *
    * The write is conditional on the status: a row that has meanwhile left the booking flow
    * matches nothing and is left alone. Returns whether a row was written.
@@ -681,22 +675,17 @@ export class BillingEventsListener {
     clinicId: string,
     paymentId: string
   ): Promise<boolean> {
-    // VIDEO_CALL appointments start in PENDING with a payment window. Now that payment has
-    // succeeded, transition them through SCHEDULED → CONFIRMED in two steps so the UI can tell
-    // apart "payment received, awaiting doctor confirmation" from "fully confirmed by the
-    // clinic". We also clear `paymentExpiresAt` so the auto-cancel scheduler ignores this row
-    // going forward.
-    //
-    // IN_PERSON appointments skip PENDING (they use the clinic's subscription model), so for
-    // them we go straight to CONFIRMED exactly like the legacy flow did.
+    // A paid booking is CONFIRMED in one step, never parked in SCHEDULED: a VIDEO_CALL is
+    // doctor-confirmed by virtue of payment (2026-12-10: a paid video booking must read
+    // CONFIRMED). `paymentExpiresAt` is cleared so the payment-window sweep ignores the row.
+    // The finaliser normally confirmed the booking already; this covers payment.completed events
+    // from elsewhere.
     const currentStatus = String(appointment.status || '').toUpperCase();
     const isPendingPaymentState =
       currentStatus === String(AppointmentStatus.PENDING) ||
       currentStatus === 'PENDING_PAYMENT' ||
       currentStatus === 'AWAITING_PAYMENT';
-    const nextStatus = isPendingPaymentState
-      ? AppointmentStatus.SCHEDULED
-      : AppointmentStatus.CONFIRMED;
+    const nextStatus = AppointmentStatus.CONFIRMED;
 
     // Only a row still in the booking flow advances. An already CONFIRMED (or in-progress) row
     // keeps its status and only has its payment hold released: re-sending CONFIRMED made the
@@ -704,7 +693,7 @@ export class BillingEventsListener {
     // handlePaymentCallback computed from the visit's own start, so a video visit paid today for
     // tomorrow expired tonight.
     const canAdvance =
-      isPendingPaymentState || PAYABLE_APPOINTMENT_STATUSES.some(s => String(s) === currentStatus);
+      isPendingPaymentState || PAYMENT_CONFIRMABLE_STATUSES.includes(currentStatus);
 
     const data: {
       paymentExpiresAt: null;
@@ -713,13 +702,11 @@ export class BillingEventsListener {
     } = { paymentExpiresAt: null };
     if (canAdvance) {
       data.status = nextStatus;
-      if (nextStatus === AppointmentStatus.CONFIRMED) {
-        // Explicit expiry, for the middleware reason above.
-        data.confirmationExpiresAt = resolvePaidConfirmationExpiresAt(appointment);
-      }
+      // Explicit expiry, for the middleware reason above.
+      data.confirmationExpiresAt = resolvePaidConfirmationExpiresAt(appointment);
     }
     const status = canAdvance
-      ? { in: [...PAYABLE_APPOINTMENT_STATUSES] }
+      ? { in: [...PAYMENT_CONFIRMABLE_STATUSES] }
       : { notIn: [...SETTLED_APPOINTMENT_STATUSES] };
 
     const result = await this.databaseService.executeHealthcareWrite(

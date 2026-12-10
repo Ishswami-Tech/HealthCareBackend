@@ -80,12 +80,14 @@ import {
 } from '@services/billing/invoice-payment-attempt.util';
 import {
   PAYMENT_EXPIRES_AT_KEY,
+  PAYMENT_TIME_RAN_OUT_MESSAGE,
   PAYMENT_WINDOW_BATCH_SIZE,
   PAYMENT_WINDOW_LOCK_KEY,
   PAYMENT_WINDOW_LOCK_TTL_SECONDS,
   attemptExpiresAt,
   decideWindowVerdict,
   invoicePaymentExpiresAt,
+  isBookingPaymentWindowClosed,
   isPastPaymentWindow,
   isReadyToExpire,
   paymentWindowEnd,
@@ -158,6 +160,7 @@ import {
   buildSettlementReviewMetadata,
   hasSettlementReview,
   hasSubscriptionRenewalStamp,
+  invoiceAppointmentId,
   isAmountCovered,
   isPersistedAnomaly,
   buildLateSettlementMetadata,
@@ -175,9 +178,11 @@ import type { CashfreePaymentLink } from '@payment/adapters/cashfree/cashfree-pa
 import {
   PAYMENT_LINK_IDS_KEY,
   buildPaymentLinkId,
+  isPaymentLinkId,
   paymentLinkIdsOf,
   paymentRowIdFromLinkId,
 } from '@payment/payment-link-id.util';
+import { withTimeout } from '@utils/async-bounds.util';
 import { PaymentHandoffTokenService } from '@payment/payment.handoff-token.service';
 import { ConfigService } from '@config/config.service';
 import type {
@@ -187,7 +192,7 @@ import type {
   RefundResult,
 } from '@core/types/payment.types';
 import { PaymentProvider } from '@core/types/payment.types';
-import { formatDateInIST, IST_TIMEZONE, nowIso } from '@utils/date-time.util';
+import { formatDateInIST, formatDateKeyInIST, IST_TIMEZONE, nowIso } from '@utils/date-time.util';
 import { endOfIstDay } from '@utils/clock.util';
 import { pickConsultationFee, positiveFeeOrNull } from '@utils/walk-in-plan-policy.util';
 import {
@@ -288,6 +293,12 @@ const APPOINTMENT_PAYMENT_LOCK_TTL_SECONDS = 30;
 /** Cross-copy invoice WhatsApp lock: held at most this long by a send that never finished. */
 const INVOICE_WHATSAPP_LOCK_TTL_SECONDS = 60;
 const INVOICE_WHATSAPP_POLL_MS = 500;
+
+/** One gateway order check of the VIDEO_CALL expiry sweep may take at most this long. */
+const GATEWAY_ORDER_CHECK_TIMEOUT_MS = 10_000;
+
+/** See BillingService.resolveLapsedAppointmentPayment. */
+export type LapsedBookingResolution = 'paid' | 'unpaid' | 'retry' | 'open' | 'late';
 
 @Injectable()
 export class BillingService {
@@ -688,6 +699,39 @@ export class BillingService {
     return patientRecord?.userId ?? null;
   }
 
+  /**
+   * The doctor's queue views for the appointment's day, by exact key (the same keys
+   * AppointmentQueueService.getDoctorQueue and the check-in service cache under):
+   * `queue:doctor:<clinicId>:<doctorId>:<day>:clinic[:<locationId>]` and
+   * `queue:doctor:<doctorId>:<clinicId>`. Best effort: a failure is logged and the entries
+   * age out via their TTL.
+   */
+  private async invalidateDoctorQueueCaches(args: {
+    doctorId: string;
+    clinicId: string;
+    date: Date | string | null | undefined;
+    locationId: string | null | undefined;
+  }): Promise<number> {
+    const dayKey = `queue:doctor:${args.clinicId}:${args.doctorId}:${formatDateKeyInIST(args.date ?? new Date())}:clinic`;
+    const keys = [
+      dayKey,
+      ...(args.locationId ? [`${dayKey}:${args.locationId}`] : []),
+      `queue:doctor:${args.doctorId}:${args.clinicId}`,
+    ];
+    try {
+      return await this.cacheService.del(...keys);
+    } catch (error) {
+      void this.loggingService.log(
+        LogType.CACHE,
+        LogLevel.WARN,
+        `Doctor queue cache could not be invalidated: ${error instanceof Error ? error.message : String(error)}`,
+        'BillingService.invalidateDoctorQueueCaches',
+        { doctorId: args.doctorId, clinicId: args.clinicId }
+      );
+      return 0;
+    }
+  }
+
   public async syncAppointmentAfterPayment(args: {
     appointmentId: string;
     clinicId: string;
@@ -751,10 +795,21 @@ export class BillingService {
         appointment.doctorId || undefined,
         resolvedClinicId
       ),
-      // Invalidate video consultation status cache for video appointments after payment
-      appointment.type === 'VIDEO'
+      // The video join / consultation status cache: the type is VIDEO_CALL (comparing with
+      // 'VIDEO' never matched, so a paid call could keep answering "payment required").
+      String(appointment.type).toUpperCase() === 'VIDEO_CALL' ||
+      String(appointment.type).toUpperCase() === 'VIDEO'
         ? this.cacheService.invalidateVideoCacheForAppointment(appointment.id)
         : Promise.resolve(false),
+      // The doctor's live queue (check-in and queue services key it by doctor and clinic).
+      appointment.doctorId
+        ? this.invalidateDoctorQueueCaches({
+            doctorId: appointment.doctorId,
+            clinicId: resolvedClinicId,
+            date: appointment.date,
+            locationId: appointment.locationId,
+          })
+        : Promise.resolve(0),
       ...cacheIdentityIds.map(identityId =>
         this.cacheService.invalidateMyAppointmentsCache(identityId)
       ),
@@ -5572,18 +5627,17 @@ export class BillingService {
       );
     }
 
-    const paymentExpiresAt = (appointment as { paymentExpiresAt?: Date | string | null })
-      .paymentExpiresAt;
-    const expiresAt =
-      paymentExpiresAt instanceof Date
-        ? paymentExpiresAt.getTime()
-        : typeof paymentExpiresAt === 'string'
-          ? new Date(paymentExpiresAt).getTime()
-          : null;
-    if (expiresAt && expiresAt <= Date.now()) {
-      throw new ConflictException(
-        'The payment window for this appointment has expired. Please book a new appointment.'
-      );
+    if (
+      isBookingPaymentWindowClosed(
+        appointment as { status?: string | null; paymentExpiresAt?: Date | string | null }
+      )
+    ) {
+      throw new ConflictException(PAYMENT_TIME_RAN_OUT_MESSAGE);
+    }
+    // Same check on the fresh row the expiry sweep writes (the read above may be cached).
+    const booking = await this.paymentStore.readBooking(appointmentId, appointment.clinicId);
+    if (booking && isBookingPaymentWindowClosed(booking)) {
+      throw new ConflictException(PAYMENT_TIME_RAN_OUT_MESSAGE);
     }
 
     const billingUserId = await this.resolveAppointmentBillingUserId(appointment);
@@ -5766,6 +5820,8 @@ export class BillingService {
       appointmentId: appointment.id,
       appointmentType,
       clinicId: appointment.clinicId,
+      // The provider closes the order with the booking's window, not a full window from now.
+      ...(booking?.paymentExpiresAt ? { paymentWindowEndsAt: booking.paymentExpiresAt } : {}),
       metadata: {
         invoiceId: invoice.id,
         invoiceNumber: invoice.invoiceNumber,
@@ -6070,9 +6126,9 @@ export class BillingService {
     // Decide on the fresh row (the detail read above may be cached) and on the linked visit: a
     // bill whose appointment expired / was cancelled is dead even before its system void lands.
     const freshInvoice = await this.paymentStore.readInvoice(invoice.id, invoice.clinicId);
-    const linkedAppointmentId = this.asSafeString(
-      this.asRecord(freshInvoice?.metadata ?? invoice.metadata)?.['appointmentId']
-    );
+    const linkedAppointmentId =
+      invoiceAppointmentId(freshInvoice) ??
+      this.asSafeString(this.asRecord(invoice.metadata)?.['appointmentId']);
     const linkedAppointment = linkedAppointmentId
       ? await this.databaseService.findAppointmentByIdSafe(linkedAppointmentId)
       : null;
@@ -6090,6 +6146,16 @@ export class BillingService {
     // sent to pay again: settle the open attempt from the gateway's own answer first.
     if (await this.settleOpenInvoiceAttemptIfPaid(invoice.id, invoice.clinicId, provider)) {
       throw new BadRequestException('Invoice is already paid');
+    }
+
+    // The booking's own payment window (VIDEO_CALL): once it is over no new order or attempt is
+    // opened - the patient books again (2026-12-10: a retry order opened a second after the
+    // window was paid after the booking expired). Decided on the fresh row the expiry sweep writes.
+    const booking = linkedAppointmentId
+      ? await this.paymentStore.readBooking(linkedAppointmentId, invoice.clinicId)
+      : null;
+    if (booking && isBookingPaymentWindowClosed(booking)) {
+      throw new ConflictException(PAYMENT_TIME_RAN_OUT_MESSAGE);
     }
 
     const user = await this.databaseService.findUserByIdSafe(invoice.userId);
@@ -6126,6 +6192,8 @@ export class BillingService {
       ...(user?.name && { customerName: user.name }),
       description: `Payment for invoice ${invoice.invoiceNumber}`,
       clinicId: invoice.clinicId,
+      // The provider closes the order with the booking's window, not a full window from now.
+      ...(booking?.paymentExpiresAt ? { paymentWindowEndsAt: booking.paymentExpiresAt } : {}),
       metadata: {
         invoiceId: invoice.id,
         invoiceNumber: invoice.invoiceNumber,
@@ -7643,11 +7711,15 @@ export class BillingService {
 
   /**
    * VIDEO_CALL booking payment window (VideoAppointmentSchedulerService): before a PENDING
-   * booking whose window (+ provider buffer) is over is expired, its open payment is checked with
-   * the gateway the same way the invoice sweep does.
-   * - 'paid': the gateway confirmed the payment (lost callback, or a payment confirmed inside the
-   *   provider buffer after our window): it is finalised and the booking confirmed. Never marked
-   *   paid without the gateway's confirmation.
+   * booking whose window (+ provider buffer) is over is expired, every payment of the booking
+   * (its linked one and every attempt on its invoice: a retry order's payment has no link) is
+   * checked with the gateway.
+   * - 'open': a gateway order of the booking is still ACTIVE (the patient may be paying it right
+   *   now): the booking is left for a later run, until that order is paid or closes.
+   * - 'paid': the gateway confirmed a payment (lost callback, payment inside the provider buffer):
+   *   it is finalised and the booking confirmed. Never marked paid without the gateway.
+   * - 'late': a payment completed but the booking cannot take it (slot given away / visit over):
+   *   the payment was flagged LATE_SETTLEMENT, the booking is expired.
    * - 'unpaid': no payment, or the gateway answered not paid -> expire the booking.
    * - 'retry': the gateway could not be asked; retried next run, expired once far past the window.
    */
@@ -7656,15 +7728,11 @@ export class BillingService {
     appointmentId: string;
     paymentExpiresAt: Date;
     now?: Date;
-  }): Promise<'paid' | 'unpaid' | 'retry'> {
+  }): Promise<LapsedBookingResolution> {
     const now = args.now ?? new Date();
     const context = 'BillingService.resolveLapsedAppointmentPayment';
     const forAppointment = async (): Promise<PaymentRow[]> =>
-      (
-        (await this.databaseService.findPaymentsSafe({
-          appointmentId: args.appointmentId,
-        })) as unknown as PaymentRow[]
-      ).filter(payment => String(payment.clinicId) === String(args.clinicId));
+      await this.paymentStore.listBookingPayments(args.appointmentId, args.clinicId);
     const isStatus = (payment: PaymentRow, status: PaymentStatus): boolean =>
       String(payment.status).toUpperCase() === String(status);
 
@@ -7677,32 +7745,53 @@ export class BillingService {
           (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
         );
       for (const payment of open) {
+        const order = await this.readGatewayOrderState(payment, context);
+        if (order === 'active') {
+          void this.loggingService.log(
+            LogType.PAYMENT,
+            LogLevel.INFO,
+            'Lapsed VIDEO_CALL booking still has an ACTIVE gateway order: not expired yet',
+            context,
+            { clinicId: args.clinicId, appointmentId: args.appointmentId, paymentId: payment.id }
+          );
+          return 'open';
+        }
         const verified = await this.verifyLapsedAttemptWithGateway(payment, context);
-        gatewayReachable = gatewayReachable && verified.gatewayReachable;
+        gatewayReachable = gatewayReachable && order !== 'unknown' && verified.gatewayReachable;
       }
       payments = open.length > 0 ? await forAppointment() : payments;
     }
 
     const paid = payments.find(payment => isStatus(payment, PaymentStatus.COMPLETED));
     if (paid) {
-      // The payment was already gateway-verified and amount-checked; the booking was left
-      // PENDING only because the confirm step enforces our (shorter) window. Confirm it now.
+      // The payment was already gateway-verified and amount-checked. Confirm the booking by the
+      // normal rules (a system repair, not staff): the slot must still be free and not over.
       const orderId =
         this.asSafeString(this.asRecord(paid.metadata)?.['orderId']) ||
         paid.transactionId ||
         paid.id;
-      await this.finaliser.repairManually(paid, {
+      const outcome = await this.finaliser.repairManually(paid, {
         actorUserId: 'system-payment-window-sweep',
         orderId,
+        manual: false,
       });
+      const late = outcome.confirmation === 'slot-taken' || outcome.confirmation === 'slot-passed';
       void this.loggingService.log(
         LogType.PAYMENT,
         LogLevel.WARN,
-        'Gateway-confirmed payment found for a lapsed VIDEO_CALL booking: booking confirmed instead of expired',
+        late
+          ? 'Gateway-confirmed payment found for a lapsed VIDEO_CALL booking whose slot is gone: payment flagged for refund / rebook, booking expired'
+          : 'Gateway-confirmed payment found for a lapsed VIDEO_CALL booking: booking confirmed instead of expired',
         context,
-        { clinicId: args.clinicId, appointmentId: args.appointmentId, paymentId: paid.id, orderId }
+        {
+          clinicId: args.clinicId,
+          appointmentId: args.appointmentId,
+          paymentId: paid.id,
+          orderId,
+          confirmation: outcome.confirmation ?? null,
+        }
       );
-      return 'paid';
+      return late ? 'late' : 'paid';
     }
 
     const verdict = decideWindowVerdict({
@@ -7712,6 +7801,55 @@ export class BillingService {
       now,
     });
     return verdict === 'retry' ? 'retry' : 'unpaid';
+  }
+
+  /**
+   * The gateway's own state of a payment attempt's order (Cashfree get-order), bounded by a
+   * timeout: 'active' while Cashfree still accepts a payment for it, 'closed' when it answered
+   * anything else (paid / expired / terminated / no such order) or the provider has no order to
+   * ask about, 'unknown' when it could not be asked (error, timeout).
+   */
+  private async readGatewayOrderState(
+    payment: PaymentRow,
+    context: string
+  ): Promise<'active' | 'closed' | 'unknown'> {
+    const metadata = this.asRecord(payment.metadata) ?? {};
+    const provider =
+      this.normalizePaymentProvider(metadata['provider']) ?? PaymentProvider.CASHFREE;
+    const orderId =
+      this.asSafeString(metadata['orderId']) ||
+      this.asSafeString(metadata['invoiceNumber']) ||
+      this.asSafeString(payment.transactionId);
+    if (provider !== PaymentProvider.CASHFREE || !orderId || isPaymentLinkId(orderId)) {
+      return 'closed';
+    }
+    try {
+      const status = await withTimeout(
+        this.paymentService.verifyPaymentStatus(payment.clinicId, {
+          orderId,
+          paymentId: this.asSafeString(payment.transactionId) || orderId,
+          provider,
+        }),
+        GATEWAY_ORDER_CHECK_TIMEOUT_MS,
+        'Cashfree order check'
+      );
+      const orderStatus = this.asSafeString(this.asRecord(status.metadata)?.['order_status']);
+      return orderStatus.toUpperCase() === 'ACTIVE' ? 'active' : 'closed';
+    } catch (error) {
+      if (this.isGatewayOrderNotFound(error)) {
+        return 'closed';
+      }
+      void this.loggingService.log(
+        LogType.PAYMENT,
+        LogLevel.WARN,
+        `Could not read the gateway order of a lapsed booking payment: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        context,
+        { clinicId: payment.clinicId, paymentId: payment.id, orderId }
+      );
+      return 'unknown';
+    }
   }
 
   /** The gateway answered that the order does not exist (HTTP 404): it was never paid. */

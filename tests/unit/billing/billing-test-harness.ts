@@ -56,6 +56,9 @@ export function createBillingService(overrides: BillingHarnessOverrides = {}): {
   if (!cacheService['invalidateCacheByTag']) {
     cacheService['invalidateCacheByTag'] = jest.fn().mockResolvedValue(0);
   }
+  // Request locks (lock:pay:appt:<id>, ...): free unless a test sets its own cache.
+  cacheService['acquireLock'] ??= jest.fn().mockResolvedValue(true);
+  cacheService['releaseLock'] ??= jest.fn().mockResolvedValue(true);
   const loggingService: MockMap = overrides.loggingService ?? {
     log: jest.fn().mockResolvedValue(undefined),
   };

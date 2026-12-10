@@ -26,6 +26,12 @@ interface BillingLike {
 
 export interface AppointmentPaymentLike {
   readonly payment?: PaymentEntryLike | readonly PaymentEntryLike[] | null | undefined;
+  /**
+   * Payments recorded against the appointment's invoice(s). The linked `payment` is only the one
+   * holding the unique Payment.appointmentId; a retry order's payment is created without it
+   * (2026-12-10), so a COMPLETED payment here counts as paid too.
+   */
+  readonly invoicePayments?: readonly PaymentEntryLike[] | null | undefined;
   readonly paymentStatus?: string | null | undefined;
   readonly billing?: BillingLike | null | undefined;
   readonly invoice?: BillingLike | null | undefined;
@@ -68,6 +74,9 @@ export function isAppointmentPaid(appointment: AppointmentPaymentLike): boolean 
       entry.invoice?.paid === true
   );
   if (paidThroughPayment) {
+    return true;
+  }
+  if ((appointment.invoicePayments ?? []).some(entry => isPaidStatus(entry.status))) {
     return true;
   }
 
