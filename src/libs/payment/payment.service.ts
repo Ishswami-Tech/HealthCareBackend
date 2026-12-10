@@ -48,6 +48,7 @@ import {
   hasUsableCredentials,
   selectPaymentProviderCandidates,
 } from '@payment/provider-fallback.util';
+import { resolveCheckoutMode } from '@payment/checkout-mode.util';
 
 /**
  * Payment Service
@@ -333,6 +334,7 @@ export class PaymentService {
         if (!result.success) {
           throw new Error(result.error || `Payment provider ${p} returned an unsuccessful result`);
         }
+        const checkoutMode = resolveCheckoutMode(result.provider);
         const normalizedResult: PaymentResult = {
           ...result,
           metadata: {
@@ -340,6 +342,8 @@ export class PaymentService {
             amount: options.amount,
             displayAmount,
             currency: options.currency,
+            // Cashfree/Razorpay must open on the approved payment bridge (checkout-mode.util).
+            ...(checkoutMode ? { checkoutMode } : {}),
           },
         };
 
