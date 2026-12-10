@@ -135,6 +135,7 @@ import { AuthService } from '@services/auth/auth.service';
 import { NotificationPreferenceService } from '@services/notification/notification-preference.service';
 import { BillingService } from '@services/billing/billing.service';
 import { buildAppointmentInvoiceDescription } from '@services/billing/invoice-description.util';
+import { isLateSettlementFlagged } from '@services/billing/billing-payment-finalisation.util';
 
 // Use centralized types
 import type { AppointmentWithRelations } from '@core/types/database.types';
@@ -182,7 +183,11 @@ interface CompletionAppointmentRow {
   metadata?: unknown;
   completedAt?: Date | string | null;
   doctor?: { id: string; userId: string } | null;
-  payment?: { status?: string | null; invoice?: { status?: string | null } | null } | null;
+  payment?: {
+    status?: string | null;
+    metadata?: unknown;
+    invoice?: { status?: string | null } | null;
+  } | null;
   subscriptionId?: string | null;
   isSubscriptionBased?: boolean | null;
 }
@@ -1838,6 +1843,22 @@ export class AppointmentsService {
     date?: Date | string | null;
     time?: string | null;
   }): boolean {
+    return this.isWithinMinutesOfStart(appointment, getVideoEarlyJoinMinutes());
+  }
+
+  /** The visit's scheduled start (IST date + time) has been reached. */
+  private hasScheduledStartPassed(appointment: {
+    date?: Date | string | null;
+    time?: string | null;
+  }): boolean {
+    return this.isWithinMinutesOfStart(appointment, 0);
+  }
+
+  /** Now is at most `leadMinutes` before the scheduled start, or after it. False when unknown. */
+  private isWithinMinutesOfStart(
+    appointment: { date?: Date | string | null; time?: string | null },
+    leadMinutes: number
+  ): boolean {
     if (!appointment.date || !appointment.time) {
       return false;
     }
@@ -1849,8 +1870,24 @@ export class AppointmentsService {
     if (!scheduledStart) {
       return false;
     }
-    const opensAt = scheduledStart.getTime() - getVideoEarlyJoinMinutes() * 60_000;
-    return Date.now() >= opensAt;
+    return Date.now() >= scheduledStart.getTime() - leadMinutes * 60_000;
+  }
+
+  /**
+   * The visit's own linked payment was collected and applied to it (or a subscription plan
+   * covers it). Not the invoice status: a late payment refused for a taken slot marks the invoice
+   * PAID while its payment is flagged LATE_SETTLEMENT for refund / rebook.
+   */
+  private isPaymentAppliedToVisit(appointment: CompletionAppointmentRow): boolean {
+    if (appointment.isSubscriptionBased === true && Boolean(appointment.subscriptionId)) {
+      return true;
+    }
+    const payment = appointment.payment;
+    return (
+      Boolean(payment) &&
+      isPaidPaymentStatus(payment?.status) &&
+      !isLateSettlementFlagged(payment?.metadata)
+    );
   }
 
   private resolveVideoAppointmentRescheduleDeadline(appointment: {
@@ -5727,7 +5764,9 @@ export class AppointmentsService {
         where: { id: appointmentId, clinicId },
         include: {
           doctor: { select: { id: true, userId: true } },
-          payment: { select: { status: true, invoice: { select: { status: true } } } },
+          payment: {
+            select: { status: true, metadata: true, invoice: { select: { status: true } } },
+          },
         },
       });
     });
@@ -5847,12 +5886,26 @@ export class AppointmentsService {
           context
         );
       }
+      // A second exception: a PAID video visit the expiry job closed because the call never ran
+      // in the app (the doctor held it on WhatsApp/phone) may be completed by the clinic admin or
+      // the treating doctor once its start time has passed (2026-12-10: eight paid visits were
+      // stuck EXPIRED with "Only an appointment that is in progress can be completed"). "Paid"
+      // here is strict: the visit's own payment was applied to it (a late payment refused
+      // because the slot was given away leaves the invoice PAID but must stay refundable).
+      const completableExpiredPaidVideoVisit =
+        isVideoVisit &&
+        currentStatus === String(AppointmentStatus.EXPIRED) &&
+        this.hasScheduledStartPassed(appointmentRecord) &&
+        this.isPaymentAppliedToVisit(appointmentRecord);
       if (
         !completableConfirmedVideoVisit &&
+        !completableExpiredPaidVideoVisit &&
         !isValidAppointmentStatusTransition(currentStatus, String(AppointmentStatus.COMPLETED))
       ) {
         throw this.errors.businessRuleViolation(
-          `Only an appointment that is in progress can be completed (this one is ${currentStatus.toLowerCase().replace(/_/g, ' ')}).`,
+          currentStatus === String(AppointmentStatus.EXPIRED) && isVideoVisit
+            ? 'Only a paid video visit whose start time has passed can be completed after it expired.'
+            : `Only an appointment that is in progress can be completed (this one is ${currentStatus.toLowerCase().replace(/_/g, ' ')}).`,
           context
         );
       }
@@ -5913,6 +5966,16 @@ export class AppointmentsService {
                 consultationCompletedAt: completedAtIso,
                 // The authenticated user, not whoever the request body claims to be.
                 consultationCompletedBy: userId,
+                ...(completableExpiredPaidVideoVisit
+                  ? {
+                      completedFromExpired: {
+                        by: userId,
+                        role,
+                        at: completedAtIso,
+                        reason: 'Paid video visit held outside the app',
+                      },
+                    }
+                  : {}),
               },
             },
           });

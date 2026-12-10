@@ -20,6 +20,7 @@ import {
   OTHER_CLINIC,
   appointmentRow,
   buildHarness,
+  fixtureDate,
   paidVideoRow,
   rejection,
 } from './appointments-harness';
@@ -192,6 +193,126 @@ describe('video visit completion: the doctor and the clinic admin only', () => {
         true
       );
     });
+  });
+});
+
+describe('a paid video visit the expiry job closed can still be completed', () => {
+  // 2026-12-10: visits the doctor held on WhatsApp were auto-expired although paid, and the clinic
+  // admin got "Only an appointment that is in progress can be completed (this one is expired)".
+  let harness: ReturnType<typeof buildHarness>;
+
+  beforeEach(() => {
+    harness = buildHarness();
+  });
+
+  const complete = (role: string, userId: string) =>
+    harness.service.completeAppointment('appt-1', completeDto(), userId, CLINIC, role);
+
+  const expiredVisit = (overrides: Row = {}): Row =>
+    paidVideoRow({ status: 'EXPIRED', date: fixtureDate(-2), ...overrides });
+
+  it('the clinic admin completes a paid EXPIRED video visit whose start has passed', async () => {
+    harness.db.insert('appointment', expiredVisit());
+
+    const result = (await complete(Role.CLINIC_ADMIN, 'user-admin')) as { success: boolean };
+
+    expect(result.success).toBe(true);
+    const row = harness.db.rows('appointment')[0];
+    expect(row?.['status']).toBe('COMPLETED');
+    expect((row?.['metadata'] as Record<string, unknown>)['completedFromExpired']).toMatchObject({
+      by: 'user-admin',
+      role: Role.CLINIC_ADMIN,
+    });
+  });
+
+  it('the treating doctor completes it too', async () => {
+    harness.db.insert('appointment', expiredVisit());
+
+    await complete(Role.DOCTOR, 'user-doctor');
+
+    expect(harness.db.rows('appointment')[0]?.['status']).toBe('COMPLETED');
+  });
+
+  it('a PAID invoice alone does not reopen it: the own payment of the visit must have been applied', async () => {
+    // A late payment refused because the slot was given away leaves the invoice PAID while the
+    // booking's own payment stays unpaid: that money is held for refund / rebook.
+    harness.db.insert(
+      'appointment',
+      expiredVisit({ payment: { status: 'EXPIRED', invoice: { status: 'PAID' } } })
+    );
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.writes).toHaveLength(0);
+  });
+
+  it('a visit whose payment was flagged as a late settlement is refused', async () => {
+    harness.db.insert(
+      'appointment',
+      expiredVisit({
+        payment: {
+          status: 'COMPLETED',
+          metadata: { settlementReview: { reason: 'LATE_SETTLEMENT', status: 'PENDING_REVIEW' } },
+          invoice: { status: 'PAID' },
+        },
+      })
+    );
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.rows('appointment')[0]?.['status']).toBe('EXPIRED');
+  });
+
+  it('a visit inside its early-join minutes but before its start is refused', async () => {
+    // Ten minutes from now, in IST: the join window (start - 15 min) is open, the start is not.
+    const startIst = new Date(Date.now() + 10 * 60_000 + 330 * 60_000).toISOString();
+    harness.db.insert(
+      'appointment',
+      expiredVisit({
+        date: new Date(`${startIst.slice(0, 10)}T00:00:00.000+05:30`),
+        time: startIst.slice(11, 16),
+      })
+    );
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.rows('appointment')[0]?.['status']).toBe('EXPIRED');
+  });
+
+  it('an unpaid EXPIRED video booking is refused', async () => {
+    harness.db.insert(
+      'appointment',
+      expiredVisit({ payment: { status: 'EXPIRED', invoice: null } })
+    );
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.writes).toHaveLength(0);
+  });
+
+  it('a paid EXPIRED visit booked for later is refused until its start time', async () => {
+    harness.db.insert('appointment', expiredVisit({ date: fixtureDate(2) }));
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.rows('appointment')[0]?.['status']).toBe('EXPIRED');
+  });
+
+  it('an EXPIRED in-person visit is still refused', async () => {
+    harness.db.insert(
+      'appointment',
+      expiredVisit({ type: 'IN_PERSON', locationId: 'loc-1', payment: null })
+    );
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.writes).toHaveLength(0);
   });
 });
 
