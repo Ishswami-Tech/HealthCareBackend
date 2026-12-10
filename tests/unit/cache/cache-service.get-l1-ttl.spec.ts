@@ -39,7 +39,16 @@ function createService(options: {
     enableL1,
     l1TTL: DEFAULT_L1_TTL,
     l1CacheService: enableL1 ? { get: l1Get, set: l1Set } : null,
-    cacheRepository: { get: repoGet, getTTL: repoGetTTL },
+    cacheRepository: {
+      get: repoGet,
+      getTTL: repoGetTTL,
+      // The repository's one-round-trip read (pipelined GET + TTL), built from the same mocks:
+      // a failed TTL read falls back to -1 there too.
+      getWithTTL: async (key: string) => ({
+        value: await repoGet(key),
+        ttl: await repoGetTTL(key).catch(() => -1),
+      }),
+    },
   });
   return { service, repoGet, repoGetTTL, l1Get, l1Set };
 }
