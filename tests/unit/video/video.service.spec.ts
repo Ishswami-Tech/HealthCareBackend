@@ -782,6 +782,42 @@ describe('VideoService consultation lifecycle', () => {
       expect(error).toBeInstanceOf(ForbiddenException);
       expect((error as ForbiddenException).message).toContain('Payment is required');
     });
+
+    it('lets a patient in who paid by a retry order (payment found on the invoice)', async () => {
+      const { service, clients } = createHarness();
+      clients.appointment['findUnique']?.mockResolvedValue(
+        makeAppointment({ payment: { status: 'PENDING' } })
+      );
+      (clients as unknown as Record<string, Record<string, jest.Mock>>)['payment'] = {
+        findMany: jest.fn().mockResolvedValue([{ status: 'COMPLETED', metadata: {} }]),
+      };
+
+      await expect(
+        service.startConsultation('appt-1', PATIENT_USER, 'patient', patientCaller())
+      ).resolves.toBeDefined();
+    });
+
+    it('keeps the gate when the only invoice payment was flagged as a late settlement', async () => {
+      const { service, clients } = createHarness();
+      clients.appointment['findUnique']?.mockResolvedValue(
+        makeAppointment({ payment: { status: 'PENDING' } })
+      );
+      (clients as unknown as Record<string, Record<string, jest.Mock>>)['payment'] = {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            status: 'COMPLETED',
+            metadata: { settlementReview: { reason: 'LATE_SETTLEMENT' } },
+          },
+        ]),
+      };
+
+      const error = await captureError(
+        service.startConsultation('appt-1', PATIENT_USER, 'patient', patientCaller())
+      );
+
+      expect(error).toBeInstanceOf(ForbiddenException);
+      expect((error as ForbiddenException).message).toContain('Payment is required');
+    });
   });
 
   // ==========================================================================

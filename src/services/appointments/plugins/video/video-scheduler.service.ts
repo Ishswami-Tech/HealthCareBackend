@@ -81,9 +81,11 @@ const PAYMENT_WINDOW_SWEEP_ROW_TIMEOUT_MS = 30_000;
 
 /**
  * A booking is swept by one run at a time: a run that timed out on it keeps working in the
- * background, so the next run skips the booking until that work ends (or this lock lapses).
+ * background, so the next run skips the booking until that work ends. The lock is released as
+ * soon as the work ends; the TTL only frees it after a crash, so it is set well above the worst
+ * case (several 10 s gateway checks per payment, the re-check after expiry, and the DB writes).
  */
-const PAYMENT_WINDOW_SWEEP_LOCK_TTL_SECONDS = 120;
+const PAYMENT_WINDOW_SWEEP_LOCK_TTL_SECONDS = 600;
 
 @Injectable()
 export class VideoAppointmentSchedulerService {
@@ -767,19 +769,36 @@ export class VideoAppointmentSchedulerService {
   ): Promise<void> {
     const lockKey = `video:payment-window-sweep:${row.id}`;
     const lockToken = randomUUID();
-    if (
-      !(await this.cacheService.acquireLock(
+    let locked: boolean;
+    try {
+      locked = await this.cacheService.acquireLock(
         lockKey,
         PAYMENT_WINDOW_SWEEP_LOCK_TTL_SECONDS,
         lockToken
-      ))
-    ) {
+      );
+    } catch (error) {
+      // The cache cannot be reached: sweep without the lock rather than never expiring a
+      // booking while it is down. Every write below is guarded (PENDING-only updates, an
+      // idempotent finaliser), so an overlapping run cannot double-apply anything.
+      void this.loggingService.log(
+        LogType.CACHE,
+        LogLevel.WARN,
+        `Payment-window sweep lock unavailable, sweeping appointment ${row.id} without it: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        'VideoAppointmentSchedulerService.sweepLapsedVideoBooking',
+        { appointmentId: row.id, clinicId: row.clinicId }
+      );
+      await this.expireLapsedVideoBooking(row, now);
+      return;
+    }
+    if (!locked) {
       return;
     }
     try {
       await this.expireLapsedVideoBooking(row, now);
     } finally {
-      await this.cacheService.releaseLock(lockKey, lockToken);
+      await this.cacheService.releaseLock(lockKey, lockToken).catch(() => false);
     }
   }
 

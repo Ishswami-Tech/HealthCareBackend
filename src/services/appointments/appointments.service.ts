@@ -135,7 +135,10 @@ import { AuthService } from '@services/auth/auth.service';
 import { NotificationPreferenceService } from '@services/notification/notification-preference.service';
 import { BillingService } from '@services/billing/billing.service';
 import { buildAppointmentInvoiceDescription } from '@services/billing/invoice-description.util';
-import { isLateSettlementFlagged } from '@services/billing/billing-payment-finalisation.util';
+import {
+  bookingPaymentsWhere,
+  isLateSettlementFlagged,
+} from '@services/billing/billing-payment-finalisation.util';
 
 // Use centralized types
 import type { AppointmentWithRelations } from '@core/types/database.types';
@@ -1888,6 +1891,47 @@ export class AppointmentsService {
       isPaidPaymentStatus(payment?.status) &&
       !isLateSettlementFlagged(payment?.metadata)
     );
+  }
+
+  /**
+   * A completed payment recorded against the visit's invoice (not only its linked payment) was
+   * applied to it: a retry order's payment is created without the unique appointment link, so a
+   * visit paid that way has no paid linked payment. A payment flagged LATE_SETTLEMENT is held for
+   * refund / rebook and never counts. Clinic-scoped; a read failure counts as not paid.
+   */
+  private async hasAppliedInvoicePayment(appointment: CompletionAppointmentRow): Promise<boolean> {
+    try {
+      const payments = await this.databaseService.executeHealthcareRead(async client => {
+        const delegate = client['payment'] as unknown as {
+          findMany: (
+            args: PrismaDelegateArgs
+          ) => Promise<Array<{ status?: string | null; metadata?: unknown }>>;
+        };
+        return await delegate.findMany({
+          where: {
+            clinicId: appointment.clinicId,
+            status: 'COMPLETED',
+            ...bookingPaymentsWhere(appointment.id),
+          },
+          select: { status: true, metadata: true },
+          take: 10,
+        });
+      });
+      return payments.some(
+        payment => isPaidPaymentStatus(payment.status) && !isLateSettlementFlagged(payment.metadata)
+      );
+    } catch (error) {
+      void this.loggingService.log(
+        LogType.PAYMENT,
+        LogLevel.WARN,
+        `Could not read the invoice payments of an expired video visit: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        'AppointmentsService.hasAppliedInvoicePayment',
+        { appointmentId: appointment.id, clinicId: appointment.clinicId }
+      );
+      return false;
+    }
   }
 
   private resolveVideoAppointmentRescheduleDeadline(appointment: {
@@ -5896,7 +5940,8 @@ export class AppointmentsService {
         isVideoVisit &&
         currentStatus === String(AppointmentStatus.EXPIRED) &&
         this.hasScheduledStartPassed(appointmentRecord) &&
-        this.isPaymentAppliedToVisit(appointmentRecord);
+        (this.isPaymentAppliedToVisit(appointmentRecord) ||
+          (await this.hasAppliedInvoicePayment(appointmentRecord)));
       if (
         !completableConfirmedVideoVisit &&
         !completableExpiredPaidVideoVisit &&
