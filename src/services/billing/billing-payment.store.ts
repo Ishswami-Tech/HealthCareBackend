@@ -802,7 +802,12 @@ export class BillingPaymentStore {
       if (self && self.clinicId === args.clinicId && self.appointmentId !== row.id && !paidHolder) {
         if (holders.length > 0) {
           await tx.payment.updateMany({
-            where: { appointmentId: row.id, id: { not: args.paymentId } },
+            // Only the clinic's own holders read above: never another clinic's row.
+            where: {
+              id: { in: holders.map(holder => holder.id) },
+              clinicId: args.clinicId,
+              appointmentId: row.id,
+            },
             data: { appointmentId: null },
           });
           delinkedPaymentIds = holders.map(holder => holder.id);

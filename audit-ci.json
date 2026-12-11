@@ -14,6 +14,9 @@
     "GHSA-vfj7-8cjw-p6xm",
     "GHSA-ch52-4w7c-c8xp",
     "GHSA-g3hv-75wg-m249",
+    // minimatch escape() mismatch (moderate). Patched only in 11.0.8; the affected copies are
+    // 7.x / 9.x / 10.x pulled in by dev tooling (eslint, @nestjs/cli, @swc/cli, depcheck, jest),
+    // none of which ship in the production image. Remove once those tools move to minimatch 11.
     "GHSA-c859-jr93-m5j4"
   ]
 }

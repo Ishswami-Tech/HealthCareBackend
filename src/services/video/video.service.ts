@@ -71,7 +71,10 @@ import {
 } from '@core/types/video-database.types';
 import { RbacService } from '@core/rbac/rbac.service';
 import { BillingService } from '@services/billing/billing.service';
-import { bookingPaymentsWhere } from '@services/billing/billing-payment-finalisation.util';
+import {
+  bookingPaymentsWhere,
+  isLateSettlementFlagged,
+} from '@services/billing/billing-payment-finalisation.util';
 import { normalizeAppointmentId } from '@utils/appointment-id.utils';
 import { parseIstDateTime, nowIso } from '@utils/date-time.util';
 import {
@@ -1020,9 +1023,9 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
             payment: {
               findMany: (args: {
                 where: Record<string, unknown>;
-                select: { status: true };
+                select: { status: true; metadata: true };
                 take: number;
-              }) => Promise<Array<{ status: string | null }>>;
+              }) => Promise<Array<{ status: string | null; metadata: unknown }>>;
             };
           }
         ).payment.findMany({
@@ -1031,11 +1034,16 @@ export class VideoService implements OnModuleInit, OnModuleDestroy {
             status: 'COMPLETED',
             ...bookingPaymentsWhere(appointment.id),
           },
-          select: { status: true },
-          take: 1,
+          select: { status: true, metadata: true },
+          take: 10,
         })
       );
-      return invoicePayments.length > 0 ? { ...appointment, invoicePayments } : appointment;
+      // A payment flagged LATE_SETTLEMENT (slot given away / visit over) is held for refund or
+      // rebook: it never pays for this visit.
+      const applied = invoicePayments
+        .filter(payment => !isLateSettlementFlagged(payment.metadata))
+        .map(payment => ({ status: payment.status }));
+      return applied.length > 0 ? { ...appointment, invoicePayments: applied } : appointment;
     } catch (error: unknown) {
       void this.loggingService.log(
         LogType.SYSTEM,

@@ -338,4 +338,42 @@ describe('VideoAppointmentSchedulerService.handleExpiredPaymentWindows', () => {
     expect(lockKey).toBe('video:payment-window-sweep:appt-1');
     expect(free.releaseLock).toHaveBeenCalledWith(lockKey, token);
   });
+
+  it('still sweeps a booking when the cache cannot be reached for its lock', async () => {
+    // A cache outage must not stop every lapsed booking from expiring (their slots stay held).
+    const { scheduler, acquireLock, releaseLock, resolveLapsed, updateStatus } =
+      createSweep('unpaid');
+    acquireLock.mockRejectedValue(new Error('cache down'));
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    expect(resolveLapsed).toHaveBeenCalled();
+    expect(updateStatus).toHaveBeenCalledWith(
+      'appt-1',
+      expect.objectContaining({ status: 'EXPIRED' }),
+      'system',
+      'clinic-1',
+      'SYSTEM'
+    );
+    expect(releaseLock).not.toHaveBeenCalled();
+  });
+
+  it('a lock release that fails does not fail the swept booking', async () => {
+    const { scheduler, releaseLock, updateStatus } = createSweep('unpaid');
+    releaseLock.mockRejectedValue(new Error('cache down'));
+
+    await expect(scheduler.handleExpiredPaymentWindows()).resolves.toBeUndefined();
+
+    expect(updateStatus).toHaveBeenCalledTimes(1);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds the lock long enough for a slow run (gateway checks, re-check, writes)', async () => {
+    const { scheduler, acquireLock } = createSweep('unpaid');
+
+    await scheduler.handleExpiredPaymentWindows();
+
+    const [, ttlSeconds] = acquireLock.mock.calls[0] as [string, number, string];
+    expect(ttlSeconds).toBeGreaterThanOrEqual(300);
+  });
 });

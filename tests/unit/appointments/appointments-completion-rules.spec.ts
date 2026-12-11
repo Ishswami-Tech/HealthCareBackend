@@ -265,6 +265,64 @@ describe('a paid video visit the expiry job closed can still be completed', () =
     expect(harness.db.rows('appointment')[0]?.['status']).toBe('EXPIRED');
   });
 
+  it('a visit paid by a retry order (its payment found on the booking, not the link) completes', async () => {
+    // The retry order's payment carries no unique appointment link: the linked payment stays
+    // EXPIRED while a COMPLETED payment of the booking exists.
+    harness.db.insert(
+      'appointment',
+      expiredVisit({ payment: { status: 'EXPIRED', invoice: { status: 'PAID' } } })
+    );
+    harness.db.insert('payment', {
+      id: 'pay-retry',
+      clinicId: CLINIC,
+      appointmentId: 'appt-1',
+      status: 'COMPLETED',
+      metadata: {},
+    });
+
+    const result = (await complete(Role.CLINIC_ADMIN, 'user-admin')) as { success: boolean };
+
+    expect(result.success).toBe(true);
+    expect(harness.db.rows('appointment')[0]?.['status']).toBe('COMPLETED');
+  });
+
+  it('a retry-order payment flagged as a late settlement does not reopen it', async () => {
+    harness.db.insert(
+      'appointment',
+      expiredVisit({ payment: { status: 'EXPIRED', invoice: { status: 'PAID' } } })
+    );
+    harness.db.insert('payment', {
+      id: 'pay-retry',
+      clinicId: CLINIC,
+      appointmentId: 'appt-1',
+      status: 'COMPLETED',
+      metadata: { settlementReview: { reason: 'LATE_SETTLEMENT', status: 'PENDING_REVIEW' } },
+    });
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+    expect(harness.db.rows('appointment')[0]?.['status']).toBe('EXPIRED');
+  });
+
+  it("another clinic's completed payment of the same booking id does not reopen it", async () => {
+    harness.db.insert(
+      'appointment',
+      expiredVisit({ payment: { status: 'EXPIRED', invoice: { status: 'PAID' } } })
+    );
+    harness.db.insert('payment', {
+      id: 'pay-other',
+      clinicId: OTHER_CLINIC,
+      appointmentId: 'appt-1',
+      status: 'COMPLETED',
+      metadata: {},
+    });
+
+    const error = await rejection(complete(Role.CLINIC_ADMIN, 'user-admin'));
+
+    expect(error.getStatus()).toBe(400);
+  });
+
   it('a visit inside its early-join minutes but before its start is refused', async () => {
     // Ten minutes from now, in IST: the join window (start - 15 min) is open, the start is not.
     const startIst = new Date(Date.now() + 10 * 60_000 + 330 * 60_000).toISOString();
